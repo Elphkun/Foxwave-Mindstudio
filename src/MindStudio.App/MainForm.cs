@@ -530,8 +530,14 @@ internal sealed class MainForm : Form
         SetBusy(true, "Rendering…");
         try
         {
-            var result = await Task.Run(() => Renderer.Render(source, program, settings, progress, cts.Token), cts.Token);
-            if (cts.IsCancellationRequested) return null;
+            // Cancellation (e.g. a node edit while a render runs) is caught inside the worker, so the
+            // Visual Studio debugger doesn't stop on it as a "user-unhandled" exception.
+            var result = await Task.Run(() =>
+            {
+                try { return Renderer.Render(source, program, settings, progress, cts.Token); }
+                catch (OperationCanceledException) { return (RenderResult?)null; }
+            });
+            if (result == null || cts.IsCancellationRequested) return null;
             _rendered = result.Audio;
             SetStatus(result.ClipProtectionDb < -0.05
                 ? $"Rendered. Turned down {-result.ClipProtectionDb:0.0} dB to avoid clipping."
