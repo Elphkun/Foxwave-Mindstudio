@@ -5,7 +5,8 @@ namespace MindStudio.App;
 
 /// <summary>
 /// The timeline graph: beat rate (Hz, log scale) against time.
-/// Click empty space to add a point, drag a point to move it, right-click a point to delete it.
+/// Click empty space to add a point, drag a point to move it, double-click a point to type its Hz,
+/// right-click a point to delete it.
 /// </summary>
 internal sealed class BeatProgramEditor : Control
 {
@@ -17,6 +18,7 @@ internal sealed class BeatProgramEditor : Control
     private double _playheadSec = -1;
     private BeatNode? _dragging;
     private BeatNode? _hover;
+    private (double TimeSec, double Hz) _dragStart;
 
     public event EventHandler? ProgramChanged;
 
@@ -196,6 +198,7 @@ internal sealed class BeatProgramEditor : Control
             ProgramChanged?.Invoke(this, EventArgs.Empty);
         }
         _dragging = near;
+        _dragStart = (near.TimeSec, near.Hz);
         Capture = true;
         Invalidate();
     }
@@ -220,10 +223,12 @@ internal sealed class BeatProgramEditor : Control
         base.OnMouseUp(e);
         if (_dragging != null)
         {
+            // Only re-render if the point actually moved; a plain click (or the first half of a double-click) changes nothing.
+            bool moved = _dragging.TimeSec != _dragStart.TimeSec || _dragging.Hz != _dragStart.Hz;
             _dragging = null;
             Capture = false;
             Invalidate();
-            ProgramChanged?.Invoke(this, EventArgs.Empty);
+            if (moved) ProgramChanged?.Invoke(this, EventArgs.Empty);
         }
     }
 
@@ -231,5 +236,116 @@ internal sealed class BeatProgramEditor : Control
     {
         base.OnMouseLeave(e);
         if (_hover != null) { _hover = null; Invalidate(); }
+    }
+
+    protected override void OnMouseDoubleClick(MouseEventArgs e)
+    {
+        base.OnMouseDoubleClick(e);
+        if (e.Button != MouseButtons.Left) return;
+        var node = NodeNear(e.Location);
+        if (node != null) ShowHzEditor(node);
+    }
+
+    /// <summary>
+    /// A tiny popup next to the node for typing an exact beat rate (0.5..40 Hz).
+    /// Enter or clicking away applies it; Esc cancels.
+    /// </summary>
+    private void ShowHzEditor(BeatNode node)
+    {
+        // Stop any drag the double-click's first click started.
+        _dragging = null;
+        Capture = false;
+
+        var num = new NumericUpDown
+        {
+            Minimum = (decimal)BeatProgram.MinHz,
+            Maximum = (decimal)BeatProgram.MaxHz,
+            DecimalPlaces = 2,
+            Increment = 0.5m,
+            Width = 70,
+            Value = (decimal)Math.Clamp(node.Hz, BeatProgram.MinHz, BeatProgram.MaxHz),
+            Margin = new Padding(0, 2, 4, 0),
+        };
+        var label = new Label
+        {
+            Text = $"Hz at {TimeSpan.FromSeconds(node.TimeSec):m\\:ss}  ({BeatProgram.MinHz:0.#}–{BeatProgram.MaxHz:0} Hz)",
+            AutoSize = true,
+            Margin = new Padding(0, 6, 0, 0),
+        };
+        var row = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Padding = new Padding(4), Margin = Padding.Empty };
+        row.Controls.Add(num);
+        row.Controls.Add(label);
+
+        var host = new ToolStripControlHost(row) { Margin = Padding.Empty, Padding = Padding.Empty, AutoSize = true };
+        var popup = new KeyRoutingDropDown { Padding = Padding.Empty, AutoClose = true, DropShadowEnabled = true };
+        popup.Items.Add(host);
+
+        bool cancelled = false;
+        // The drop-down would otherwise treat these as menu keys (Esc closes it before the box sees it,
+        // Up/Down navigate items), so it routes them here first.
+        popup.KeyHandler = key =>
+        {
+            switch (key)
+            {
+                case Keys.Enter: popup.Close(ToolStripDropDownCloseReason.Keyboard); return true;
+                case Keys.Escape: cancelled = true; popup.Close(ToolStripDropDownCloseReason.Keyboard); return true;
+                case Keys.Up: CommitTyped(num); num.UpButton(); num.Select(0, num.Text.Length); return true;
+                case Keys.Down: CommitTyped(num); num.DownButton(); num.Select(0, num.Text.Length); return true;
+                default: return false;
+            }
+        };
+        popup.Closed += (_, _) =>
+        {
+            if (!cancelled && TryReadHz(num, out double hz) && Math.Abs(hz - node.Hz) > 1e-9)
+            {
+                node.Hz = hz;
+                Invalidate();
+                ProgramChanged?.Invoke(this, EventArgs.Empty);
+            }
+            BeginInvoke(popup.Dispose);
+        };
+
+        var at = new Point((int)XOf(node.TimeSec) + 10, (int)YOf(node.Hz) + 10);
+        popup.Show(this, at);
+        num.Focus();
+        num.Select(0, num.Text.Length);
+    }
+
+    /// <summary>
+    /// A drop-down that hands Enter, Esc and Up/Down (without modifiers) to <see cref="KeyHandler"/> before its own
+    /// menu handling, so a hosted input box behaves like a normal box.
+    /// </summary>
+    private sealed class KeyRoutingDropDown : ToolStripDropDown
+    {
+        public Func<Keys, bool>? KeyHandler { get; set; }
+
+        private bool Route(Keys keyData) =>
+            (keyData & Keys.Modifiers) == Keys.None && KeyHandler?.Invoke(keyData & Keys.KeyCode) == true;
+
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData) =>
+            Route(keyData) || base.ProcessCmdKey(ref msg, keyData);
+
+        protected override bool ProcessDialogKey(Keys keyData) =>
+            Route(keyData) || base.ProcessDialogKey(keyData);
+    }
+
+    /// <summary>Makes the box's Value match what was typed, so arrow steps start from the typed number.</summary>
+    private static void CommitTyped(NumericUpDown num)
+    {
+        if (TryReadHz(num, out double hz)) num.Value = (decimal)hz;
+    }
+
+    /// <summary>Reads what was typed, even if the box hasn't committed it yet, and keeps it within range.</summary>
+    private static bool TryReadHz(NumericUpDown num, out double hz)
+    {
+        string text = num.Text.Trim().Replace(',', '.');
+        if (double.TryParse(text, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out hz)
+            || double.TryParse(num.Text, out hz))
+        {
+            hz = Math.Round(Math.Clamp(hz, BeatProgram.MinHz, BeatProgram.MaxHz), 2);
+            return true;
+        }
+        hz = 0;
+        return false;
     }
 }

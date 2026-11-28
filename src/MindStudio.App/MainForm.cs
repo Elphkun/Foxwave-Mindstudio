@@ -124,7 +124,7 @@ internal sealed class MainForm : Form
         var hint = new Label
         {
             Dock = DockStyle.Bottom, AutoSize = true, ForeColor = SystemColors.GrayText, Padding = new Padding(0, 4, 0, 0),
-            Text = "Click to add a point · drag to move · right-click to delete. The beat glides in a straight line between points.",
+            Text = "Click to add a point · drag to move · double-click to type Hz · right-click to delete. The beat glides in a straight line between points.",
         };
         var programBox = new GroupBox { Text = "Beat program (how fast the entrainment pulses over time)", Dock = DockStyle.Fill, Padding = new Padding(8) };
         programBox.Controls.Add(_editor);

@@ -13,7 +13,7 @@ You need Windows 10 or 11, because the app uses Windows' own codecs to read MP3/
 ## Using it
 
 1. **Open music…** loads an MP3, WAV, FLAC or M4A file. You can also skip this and use **Tones only** with a length in minutes.
-2. Pick a **preset**, or shape the **beat program** yourself. Click to add a point, drag to move it, and right-click to delete it. The beat rate glides between points. The coloured bands show delta, theta, alpha, SMR, beta and gamma.
+2. Pick a **preset**, or shape the **beat program** yourself. Click to add a point, drag to move it, double-click it to type an exact rate (0.5–40 Hz), and right-click to delete it. The beat rate glides between points. The coloured bands show delta, theta, alpha, SMR, beta and gamma.
 3. Choose how the music gets entrained:
    - **Volume pulse:** loudness dips once per beat. This is the strongest method.
    - **Brightness pulse:** a filter opens and closes once per beat. It's gentler.
