@@ -9,14 +9,14 @@ internal sealed class MainForm : Form
 
     // State
     private Session _session = new();
-    private StereoBuffer? _music;          // decoded music, or null for tones only
-    private StereoBuffer? _rendered;
-    private CancellationTokenSource? _renderCts;
+    private MusicInfo? _music;             // the music file (streamed, never fully decoded), or null for tones only
+    private CancellationTokenSource? _exportCts;
     private bool _loadingUi;
 
     // Playback
     private WaveOutEvent? _output;
-    private BufferSampleProvider? _player;
+    private StreamPlayer? _player;
+    private IDisposable? _playerSource;    // the file decoder feeding playback
 
     // Controls
     private readonly Label _musicLabel = new() { AutoSize = true, UseMnemonic = false, Text = "No music loaded: tones only", Padding = new Padding(0, 7, 12, 0) };
@@ -24,7 +24,7 @@ internal sealed class MainForm : Form
     private readonly ComboBox _preset = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 220, DropDownWidth = 360, MaxDropDownItems = 24 };
     private readonly Label _presetInfo = new() { AutoSize = true, UseMnemonic = false, Padding = new Padding(8, 6, 0, 0), ForeColor = SystemColors.GrayText };
     private readonly BeatProgramEditor _editor = new() { Dock = DockStyle.Fill };
-    private readonly Button _play = new() { Text = "▶ Render && play", AutoSize = true };
+    private readonly Button _play = new() { Text = "▶ Play", AutoSize = true };
     private readonly Button _stop = new() { Text = "■ Stop", AutoSize = true, Enabled = false };
     private readonly CheckBox _bypass = new() { Text = "Hear original", AutoSize = true, Padding = new Padding(8, 5, 0, 0) };
     private readonly TrackBar _seek = new() { Minimum = 0, Maximum = 1000, TickStyle = TickStyle.None, Width = 260, Enabled = false };
@@ -34,7 +34,6 @@ internal sealed class MainForm : Form
     private readonly ProgressBar _progress = new() { Width = 140, Height = 18, Margin = new Padding(8, 8, 8, 0) };
     private readonly Label _status = new() { AutoSize = true, UseMnemonic = false, Padding = new Padding(0, 7, 0, 0) };
     private readonly System.Windows.Forms.Timer _uiTimer = new() { Interval = 100 };
-    private readonly System.Windows.Forms.Timer _rerenderTimer = new() { Interval = 400 };
 
     private readonly EffectRow _volumeRow = new("Volume pulse",
         "Pulses the music's loudness at the beat rate. The classic and strongest method.");
@@ -70,7 +69,7 @@ internal sealed class MainForm : Form
         _preset.Items.Add("Custom");
         ApplySessionToUi();
         _preset.SelectedIndex = 0;
-        SetStatus("Open a music file, or press Render & play to hear tones on their own.");
+        SetStatus("Open a music file, or press Play to hear tones on their own.");
     }
 
     /// <summary>
@@ -295,36 +294,29 @@ internal sealed class MainForm : Form
                 if (!_loadingUi) { ReadUiIntoSession(); SettingsChanged(); }
             };
 
-        _play.Click += async (_, _) => await RenderAndPlayAsync(fromStart: true);
+        _play.Click += (_, _) => StartPlayback();
         _stop.Click += (_, _) => StopPlayback();
-        _bypass.CheckedChanged += (_, _) => { if (_player != null) _player.Bypass = _bypass.Checked; };
+        _bypass.CheckedChanged += (_, _) => { if (_player != null) _player.Stream.Bypass = _bypass.Checked; };
         _seek.Scroll += (_, _) =>
         {
-            if (_player != null) _player.PositionFrames = (long)(_seek.Value / 1000.0 * _player.LengthFrames);
+            if (_player != null) _player.Seek((long)(_seek.Value / 1000.0 * _player.LengthFrames));
         };
         _exportWav.Click += async (_, _) => await ExportAsync(mp3: false);
         _exportMp3.Click += async (_, _) => await ExportAsync(mp3: true);
 
         _uiTimer.Tick += (_, _) => UpdatePlaybackUi();
-        _rerenderTimer.Tick += async (_, _) =>
-        {
-            _rerenderTimer.Stop();
-            if (_output?.PlaybackState == PlaybackState.Playing) await RenderAndPlayAsync(fromStart: false);
-        };
-        FormClosing += (_, _) => { _renderCts?.Cancel(); StopPlayback(); };
+        FormClosing += (_, _) => { _exportCts?.Cancel(); StopPlayback(); };
     }
 
-    /// <summary>Any change makes the last render stale. While playing, re-render shortly after and keep the position.</summary>
+    /// <summary>While playing, hand the new settings and beat program to the stream: they're heard within a block.</summary>
     private void SettingsChanged()
     {
-        _rendered = null;
-        if (_output?.PlaybackState == PlaybackState.Playing)
+        if (_player != null)
         {
-            _rerenderTimer.Stop();
-            _rerenderTimer.Start();
-            SetStatus("Updating…");
+            _player.Stream.Update(_session.Program, _session.Settings);
+            SetStatus("Updated.");
         }
-        else SetStatus("Settings changed. Press Render & play to hear them.");
+        else SetStatus("Settings changed. Press Play to hear them.");
     }
 
     // ───────────────────────────── session <-> UI ─────────────────────────────
@@ -397,7 +389,7 @@ internal sealed class MainForm : Form
         SetBusy(true, $"Loading {Path.GetFileName(path)}…");
         try
         {
-            var music = await Task.Run(() => AudioIO.Load(path));
+            var music = await Task.Run(() => AudioIO.Probe(path));
             double old = CurrentLength();
             _music = music;
             _session.MusicPath = path;
@@ -405,8 +397,7 @@ internal sealed class MainForm : Form
             _editor.LengthSec = music.DurationSec;
             _editor.Program = _session.Program;
             _lengthMin.Enabled = false;
-            _musicLabel.Text = $"{Path.GetFileName(path)}  ({TimeSpan.FromSeconds(music.DurationSec):m\\:ss}, {music.SampleRate} Hz)";
-            _rendered = null;
+            _musicLabel.Text = $"{Path.GetFileName(path)}  ({FormatTime(music.DurationSec)}, {music.SampleRate} Hz)";
             SetStatus("Music loaded. The beat program was stretched to fit it.");
         }
         catch (Exception ex)
@@ -428,8 +419,7 @@ internal sealed class MainForm : Form
         _editor.Program = _session.Program;
         _lengthMin.Enabled = true;
         _musicLabel.Text = "No music loaded: tones only";
-        _rendered = null;
-        SetStatus("Tones only. Switch on a tone layer on the right, then Render & play.");
+        SetStatus("Tones only. Switch on a tone layer on the right, then Play.");
     }
 
     private async Task OpenSessionAsync()
@@ -459,7 +449,6 @@ internal sealed class MainForm : Form
                 if (File.Exists(mp)) await LoadMusicKeepingProgram(mp);
                 else ShowError($"The session's music file wasn't found:\n{mp}\n\nUse Open music… to pick it again.");
             }
-            _rendered = null;
             SetStatus($"Opened {Path.GetFileName(dlg.FileName)}.");
         }
         catch (Exception ex) { ShowError($"Couldn't open that session.\n\n{ex.Message}"); }
@@ -487,7 +476,6 @@ internal sealed class MainForm : Form
         if (_music == null) _lengthMin.Enabled = true;
         SetPresetSilently(_preset.Items.Count - 1);
         _presetInfo.Text = $"From Mind WorkStation: {result.Title}";
-        _rendered = null;
 
         string lengthNote = _music != null
             ? $"Its {result.OriginalLengthSec / 60:0.#}-minute program was stretched to fit your music."
@@ -511,11 +499,11 @@ internal sealed class MainForm : Form
         SetBusy(true, $"Loading {Path.GetFileName(path)}…");
         try
         {
-            _music = await Task.Run(() => AudioIO.Load(path));
+            _music = await Task.Run(() => AudioIO.Probe(path));
             _editor.LengthSec = _music.DurationSec;
             _editor.Program = _session.Program;
             _lengthMin.Enabled = false;
-            _musicLabel.Text = $"{Path.GetFileName(path)}  ({TimeSpan.FromSeconds(_music.DurationSec):m\\:ss})";
+            _musicLabel.Text = $"{Path.GetFileName(path)}  ({FormatTime(_music.DurationSec)}, {_music.SampleRate} Hz)";
         }
         finally { SetBusy(false); }
     }
@@ -538,66 +526,46 @@ internal sealed class MainForm : Form
 
     // ───────────────────────────── render, play, export ─────────────────────────────
 
-    private async Task<StereoBuffer?> RenderAsync()
+    /// <summary>A fresh source for the current session: the music file decoded on the fly, or silence for tones only.</summary>
+    private IStereoSource OpenSource() => _music != null
+        ? new FileSource(_music.Path)
+        : new SilenceSource(_session.LengthSec, DefaultSampleRate);
+
+    /// <summary>Starts (or restarts) playback from the beginning. Nothing is rendered ahead: audio is made as it plays.</summary>
+    private void StartPlayback()
     {
-        if (_rendered != null) return _rendered;
-
+        StopPlayback();
         ReadUiIntoSession();
-        _renderCts?.Cancel();
-        var cts = _renderCts = new CancellationTokenSource();
+        IStereoSource source;
+        try { source = OpenSource(); }
+        catch (Exception ex) { ShowError($"Couldn't open the music for playback.\n\n{ex.Message}"); return; }
 
-        var source = _music ?? StereoBuffer.Silence(_session.LengthSec, DefaultSampleRate);
-        var program = _session.Program.Clone();
-        var settings = _session.Settings.Clone();
-        var progress = new Progress<double>(v => _progress.Value = (int)(v * 100));
-
-        SetBusy(true, "Rendering…");
         try
         {
-            // Cancellation (e.g. a node edit while a render runs) is caught inside the worker, so the
-            // Visual Studio debugger doesn't stop on it as a "user-unhandled" exception.
-            var result = await Task.Run(() =>
-            {
-                try { return Renderer.Render(source, program, settings, progress, cts.Token); }
-                catch (OperationCanceledException) { return (RenderResult?)null; }
-            });
-            if (result == null || cts.IsCancellationRequested) return null;
-            _rendered = result.Audio;
-            SetStatus(result.ClipProtectionDb < -0.05
-                ? $"Rendered. Turned down {-result.ClipProtectionDb:0.0} dB to avoid clipping."
-                : "Rendered.");
-            return _rendered;
+            var stream = new EntrainmentStream(source, _session.Program, _session.Settings) { Bypass = _bypass.Checked };
+            _player = new StreamPlayer(stream, _session.Settings.PreventClipping);
+            _playerSource = source as IDisposable;
+            _output = new WaveOutEvent { DesiredLatency = 200 };
+            var output = _output;
+            output.PlaybackStopped += (_, _) => BeginInvoke(() => { if (_output == output) StopPlayback(); });
+            output.Init(_player);
+            output.Play();
         }
-        catch (OperationCanceledException) { return null; }
-        catch (Exception ex) { ShowError($"Rendering failed.\n\n{ex.Message}"); return null; }
-        finally { if (_renderCts == cts) SetBusy(false); }
-    }
-
-    private async Task RenderAndPlayAsync(bool fromStart)
-    {
-        var audio = await RenderAsync();
-        if (audio == null) return;
-
-        if (_player != null && _output != null && !fromStart)
+        catch (Exception ex)
         {
-            _player.Swap(audio, _music);
+            StopPlayback();
+            (source as IDisposable)?.Dispose();
+            ShowError($"Couldn't start playback.\n\n{ex.Message}");
             return;
         }
-
-        StopPlayback();
-        _player = new BufferSampleProvider(audio, _music) { Bypass = _bypass.Checked };
-        _output = new WaveOutEvent { DesiredLatency = 200 };
-        _output.PlaybackStopped += (_, _) => BeginInvoke(() => { if (_output != null && _player != null && _player.PositionFrames >= _player.LengthFrames) StopPlayback(); });
-        _output.Init(_player);
-        _output.Play();
         _stop.Enabled = true;
         _seek.Enabled = true;
         _uiTimer.Start();
+        SetStatus("Playing. Changes are heard right away.");
     }
 
     private void StopPlayback()
     {
-        _rerenderTimer.Stop();
         _uiTimer.Stop();
         if (_output != null)
         {
@@ -607,6 +575,8 @@ internal sealed class MainForm : Form
             o.Dispose();
         }
         _player = null;
+        _playerSource?.Dispose();
+        _playerSource = null;
         _stop.Enabled = false;
         _seek.Enabled = false;
         _editor.PlayheadSec = -1;
@@ -619,11 +589,17 @@ internal sealed class MainForm : Form
         double pos = (double)_player.PositionFrames / sr, len = (double)_player.LengthFrames / sr;
         _editor.PlayheadSec = pos;
         if (!_seek.Capture) _seek.Value = len > 0 ? (int)Math.Clamp(pos / len * 1000, 0, 1000) : 0;
-        _time.Text = $"{TimeSpan.FromSeconds(pos):m\\:ss} / {TimeSpan.FromSeconds(len):m\\:ss}";
+        _time.Text = $"{FormatTime(pos)} / {FormatTime(len)}";
     }
 
+    private static string FormatTime(double sec) =>
+        TimeSpan.FromSeconds(sec).ToString(sec >= 3600 ? @"h\:mm\:ss" : @"m\:ss");
+
+    /// <summary>Streams the whole session to a file in the background. Clicking the button again cancels.</summary>
     private async Task ExportAsync(bool mp3)
     {
+        if (_exportCts != null) { _exportCts.Cancel(); return; } // the button reads "Cancel export" meanwhile
+
         var ext = mp3 ? "mp3" : "wav";
         using var dlg = new SaveFileDialog
         {
@@ -632,13 +608,35 @@ internal sealed class MainForm : Form
         };
         if (dlg.ShowDialog(this) != DialogResult.OK) return;
 
-        var audio = await RenderAsync();
-        if (audio == null) return;
-        SetBusy(true, $"Writing {Path.GetFileName(dlg.FileName)}…");
+        ReadUiIntoSession();
+        var program = _session.Program.Clone();
+        var settings = _session.Settings.Clone();
+        string path = dlg.FileName;
+        var button = mp3 ? _exportMp3 : _exportWav;
+        var other = mp3 ? _exportWav : _exportMp3;
+        string label = button.Text;
+        var cts = _exportCts = new CancellationTokenSource();
+        var progress = new Progress<double>(v => _progress.Value = (int)Math.Round(Math.Clamp(v, 0, 1) * 100));
+
+        button.Text = "Cancel export";
+        other.Enabled = false;
+        SetStatus($"Writing {Path.GetFileName(path)}…");
         try
         {
-            await Task.Run(() => { if (mp3) AudioIO.SaveMp3(audio, dlg.FileName); else AudioIO.SaveWav(audio, dlg.FileName); });
-            SetStatus($"Exported {Path.GetFileName(dlg.FileName)}.");
+            var result = await Task.Run(() =>
+            {
+                var source = OpenSource();
+                try { return AudioIO.Export(source, program, settings, path, mp3, progress, cts.Token); }
+                finally { (source as IDisposable)?.Dispose(); }
+            });
+            if (result.Cancelled) SetStatus("Export cancelled.");
+            else
+            {
+                double limitedPct = result.FramesWritten > 0 ? 100.0 * result.FramesLimited / result.FramesWritten : 0;
+                SetStatus(result.LimiterMinGain < 0.944
+                    ? $"Exported {Path.GetFileName(path)}. The limiter caught some peaks (up to {-20 * Math.Log10(result.LimiterMinGain):0.0} dB, {limitedPct:0.#}% of the time)."
+                    : $"Exported {Path.GetFileName(path)}.");
+            }
         }
         catch (Exception ex)
         {
@@ -646,14 +644,22 @@ internal sealed class MainForm : Form
                 ? $"MP3 export failed. Windows' MP3 encoder needs 44.1 or 48 kHz audio; WAV export always works.\n\n{ex.Message}"
                 : $"Export failed.\n\n{ex.Message}");
         }
-        finally { SetBusy(false); }
+        finally
+        {
+            _exportCts = null;
+            cts.Dispose();
+            button.Text = label;
+            other.Enabled = true;
+            _progress.Value = 0;
+        }
     }
 
     // ───────────────────────────── helpers ─────────────────────────────
 
     private void SetBusy(bool busy, string? message = null)
     {
-        _play.Enabled = _exportWav.Enabled = _exportMp3.Enabled = !busy;
+        _play.Enabled = !busy;
+        if (_exportCts == null) _exportWav.Enabled = _exportMp3.Enabled = !busy;
         _progress.Style = ProgressBarStyle.Continuous;
         if (!busy) _progress.Value = 0;
         if (message != null) SetStatus(message);

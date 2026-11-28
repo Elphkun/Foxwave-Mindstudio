@@ -22,8 +22,8 @@ You need Windows 10 or 11, because the app uses Windows' own codecs to read MP3/
    - **Pitch panning:** the pitch rises slightly in one ear while it falls in the other, swapping on every beat. It makes a binaural-style beat out of the music itself. Use headphones, and keep strength around 50% for music, since higher settings start to warble.
    - **Strength** sets how deep the pulse goes. **Smooth ↔ sharp** sets its shape, from a soft wave to a crisp on/off.
 4. You can switch on one or two **tone layers**. **Pitch** is the tone you hear, and the beat program sets the pulse. Binaural needs headphones.
-5. **Render & play** lets you listen. Changes made while it plays re-render after a moment, and playback keeps its position. Tick **Hear original** to compare with the untouched music.
-6. **Export WAV…** or **Export MP3…** saves the result. MP3 export uses 320 kbps constant bit rate.
+5. **Play** starts listening straight away: the sound is made as it plays, so there's nothing to render first, and any change you make while it plays is heard within a fraction of a second. Drag the position bar to jump anywhere; the beat stays in step. Tick **Hear original** to compare with the untouched music.
+6. **Export WAV…** or **Export MP3…** saves the result. MP3 export uses 320 kbps constant bit rate. Export streams the session straight to the file (many times faster than real time), so even very long sessions use little memory; click the button again to cancel. A gentle peak limiter keeps everything under -1 dBFS, and the status line says if it had to step in.
 7. **Open session…** also opens Mind WorkStation `.mws` files, such as the ones in MWS's "Default Sessions" folder. It brings in the beat program, the tones, the band limit and the pulse strengths. MWS sessions don't include their sound beds, so open your own music for them. Any music you already have open stays loaded, and the program is stretched to fit it. A short note lists anything that couldn't be carried over, such as light tracks or a different program in each ear.
 8. If the folder `_private\Default Sessions` (git-ignored) holds .mws sessions, their beat programs also show up in the preset list, named "MWS: …". To use another folder, set the environment variable `MINDSTUDIO_MWS_DIR`.
 9. **Save session…** writes a `.mindsession` file. It's readable JSON holding every setting and the path to your music.
@@ -32,10 +32,10 @@ You need Windows 10 or 11, because the app uses Windows' own codecs to read MP3/
 
 | Project | What it holds |
 | --- | --- |
-| `MindStudio.Engine` | The audio math only: beat program, presets, renderer, session file. It has no Windows dependencies. |
+| `MindStudio.Engine` | The audio math only: beat program, presets, the streaming renderer, the limiter, session file. It has no Windows dependencies. |
 | `MindStudio.App` | The WinForms window, the beat-program graph, file loading, playback and export (NAudio). |
 
-The core is `Renderer.Render` in `src/MindStudio.Engine/Renderer.cs`. A single phase counter advances by `beatHz / sampleRate` on every sample. That keeps the pulses smooth while the beat rate glides, and every effect and tone reads the same counter.
+The core is `EntrainmentStream` in `src/MindStudio.Engine/Streaming.cs`. It pulls audio a block at a time from a source (a music file decoded on the fly, or silence for tones only), keeps every filter, delay line and oscillator running between blocks, and picks up new settings at the start of the next block. A single phase counter advances by `beatHz / sampleRate` on every sample, which keeps the pulses smooth while the beat rate glides; every effect and tone reads the same counter. When you jump to a new position, `BeatProgram.CyclesUntil` works out exactly where that counter would be, so the rhythm stays in step. Playback and export both use the stream, so no song is ever held in memory as a whole. `Renderer.Render` still renders a whole buffer in one go (used for tests).
 
 ## Starting values
 

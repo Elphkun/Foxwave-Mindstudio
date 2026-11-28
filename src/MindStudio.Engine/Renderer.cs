@@ -60,6 +60,11 @@ public static class Renderer
         return Math.Clamp(Math.Min(a, b), 0.0, 1.0);
     }
 
+    /// <summary>
+    /// Renders a whole buffer in one go. Kept for tests and small jobs; the app now streams with
+    /// <see cref="EntrainmentStream"/> instead, so long sessions never sit in memory.
+    /// With PreventClipping on, the whole result is turned down if it would clip (the original behaviour).
+    /// </summary>
     public static RenderResult Render(
         StereoBuffer source,
         BeatProgram program,
@@ -67,149 +72,25 @@ public static class Renderer
         IProgress<double>? progress = null,
         CancellationToken cancel = default)
     {
-        int sr = source.SampleRate;
         int n = source.Length;
-        double total = source.DurationSec;
+        int sr = source.SampleRate;
         var outL = new float[n];
         var outR = new float[n];
-
-        var prog = program.Clone();
-        prog.Sort();
-
-        double musicGain = DbToGain(s.MusicGainDb);
-        double logLow = Math.Log(Math.Max(20.0, s.FilterLowHz));
-        double logHigh = Math.Log(Math.Max(s.FilterLowHz + 1.0, Math.Min(s.FilterHighHz, sr * 0.45)));
-
-        var tones = s.Tones.Where(t => t.Enabled).ToArray();
-        var toneGains = tones.Select(t => DbToGain(t.VolumeDb)).ToArray();
-        var tonePhaseA = new double[tones.Length]; // left / lower partial, in cycles
-        var tonePhaseB = new double[tones.Length]; // right / upper partial, in cycles
-
-        // Start at the top of the pulse (Mind WorkStation's default phase of 90 degrees), which lines up
-        // with where binaural and monaural beats begin.
-        double beatPhase = 0.25;              // cycles of the entrainment pulse
-        double f1L = 0, f2L = 0, f1R = 0, f2R = 0; // two-stage low-pass filter state per channel
-
-        // Band-limited pulsing: split each channel into "the band" and "everything else" (x - band),
-        // pulse only the band, then add them back. With the pulse at rest the sum is exactly the original.
-        bool useBand = s.Band.Enabled && (s.VolumePulse.Enabled || s.StereoPulse.Enabled);
-        var bandL = useBand ? BandSplitter.Create(s.Band, sr) : null;
-        var bandR = useBand ? BandSplitter.Create(s.Band, sr) : null;
-
-        // Pitch panning: each ear goes through a tiny delay line whose length wobbles at the beat rate,
-        // in opposite directions per ear. A shrinking delay raises the pitch and a growing one lowers it.
-        bool usePitchPan = s.PitchPan.Enabled && s.PitchPan.Depth > 0;
-        double maxSwingSamples = PitchPanMaxSwingSec * sr;
-        var delayL = usePitchPan ? new FractionalDelay((int)Math.Ceiling(maxSwingSamples * 2) + 8) : null;
-        var delayR = usePitchPan ? new FractionalDelay((int)Math.Ceiling(maxSwingSamples * 2) + 8) : null;
+        var stream = new EntrainmentStream(new BufferSource(source), program, s);
 
         int block = sr; // report progress once per second of audio
-        for (int i = 0; i < n; i++)
+        var bl = new float[block];
+        var br = new float[block];
+        int done = 0;
+        while (done < n)
         {
-            if (i % block == 0)
-            {
-                cancel.ThrowIfCancellationRequested();
-                progress?.Report((double)i / n);
-            }
-
-            double t = (double)i / sr;
-            double beatHz = Math.Clamp(prog.HzAt(t), BeatProgram.MinHz, BeatProgram.MaxHz);
-            double ease = Ease(t, total, s.EaseInSec, s.EaseOutSec);
-
-            double l = source.Left[i] * musicGain;
-            double r = source.Right[i] * musicGain;
-
-            // 1. Filter pulse: cutoff sweeps between low and high on a log scale, so it sounds even.
-            if (s.FilterPulse.Enabled)
-            {
-                double p = Pulse(beatPhase, s.FilterPulse.Sharpness);
-                double cutoff = Math.Exp(logLow + (logHigh - logLow) * p);
-                double a = 1.0 - Math.Exp(-TwoPi * cutoff / sr);
-                f1L += a * (l - f1L); f2L += a * (f1L - f2L);
-                f1R += a * (r - f1R); f2R += a * (f1R - f2R);
-                double mix = s.FilterPulse.Depth * ease;
-                l = l * (1.0 - mix) + f2L * mix;
-                r = r * (1.0 - mix) + f2R * mix;
-            }
-
-            // 2 and 3. Volume pulse and left-right pulse, combined into one gain per ear.
-            //    Volume: loudness dips by up to Depth once per beat (amplitude modulation).
-            //    Left-right: the same, but the ears are half a beat apart, so the sound alternates sides.
-            double gl = 1.0, gr = 1.0;
-            if (s.VolumePulse.Enabled)
-            {
-                double p = Pulse(beatPhase, s.VolumePulse.Sharpness);
-                double g = 1.0 - s.VolumePulse.Depth * ease * (1.0 - p);
-                gl *= g; gr *= g;
-            }
-            if (s.StereoPulse.Enabled)
-            {
-                double d = s.StereoPulse.Depth * ease;
-                gl *= 1.0 - d * (1.0 - Pulse(beatPhase, s.StereoPulse.Sharpness));
-                gr *= 1.0 - d * (1.0 - Pulse(beatPhase + 0.5, s.StereoPulse.Sharpness));
-            }
-            if (useBand)
-            {
-                double bl = bandL!.Process(l), br = bandR!.Process(r);
-                l += (gl - 1.0) * bl;   // = (l - bl) + gl * bl
-                r += (gr - 1.0) * br;
-            }
-            else
-            {
-                l *= gl; r *= gr;
-            }
-
-            // 3b. Pitch panning (applies to the whole sound, as in Mind WorkStation).
-            if (usePitchPan)
-            {
-                double swing = maxSwingSamples * s.PitchPan.Depth * ease;
-                double w = 2.0 * Pulse(beatPhase, s.PitchPan.Sharpness) - 1.0; // -1..1
-                double centre = maxSwingSamples + 2.0;
-                l = delayL!.Process(l, centre + swing * w);
-                r = delayR!.Process(r, centre - swing * w);
-            }
-
-            // 4. Optional tones following the same beat rate.
-            for (int k = 0; k < tones.Length; k++)
-            {
-                var tone = tones[k];
-                double amp = toneGains[k] * ease;
-                double c = tone.PitchHz;
-                switch (tone.Kind)
-                {
-                    case ToneKind.Binaural:
-                    {
-                        // Left ear slightly low, right ear slightly high; the difference is the beat.
-                        double sl = Math.Sin(TwoPi * tonePhaseA[k]);
-                        double sr2 = Math.Sin(TwoPi * tonePhaseB[k]);
-                        l += amp * sl; r += amp * sr2;
-                        tonePhaseA[k] = Wrap(tonePhaseA[k] + (c - beatHz * 0.5) / sr);
-                        tonePhaseB[k] = Wrap(tonePhaseB[k] + (c + beatHz * 0.5) / sr);
-                        break;
-                    }
-                    case ToneKind.Monaural:
-                    {
-                        // The same two pitches, mixed before reaching the ears.
-                        double v = 0.5 * (Math.Sin(TwoPi * tonePhaseA[k]) + Math.Sin(TwoPi * tonePhaseB[k]));
-                        l += amp * v; r += amp * v;
-                        tonePhaseA[k] = Wrap(tonePhaseA[k] + (c - beatHz * 0.5) / sr);
-                        tonePhaseB[k] = Wrap(tonePhaseB[k] + (c + beatHz * 0.5) / sr);
-                        break;
-                    }
-                    case ToneKind.Isochronic:
-                    {
-                        // One pitch, gated on and off by the beat pulse.
-                        double v = Math.Sin(TwoPi * tonePhaseA[k]) * Pulse(beatPhase, tone.Sharpness);
-                        l += amp * v; r += amp * v;
-                        tonePhaseA[k] = Wrap(tonePhaseA[k] + c / sr);
-                        break;
-                    }
-                }
-            }
-
-            outL[i] = (float)l;
-            outR[i] = (float)r;
-            beatPhase = Wrap(beatPhase + beatHz / sr);
+            cancel.ThrowIfCancellationRequested();
+            progress?.Report((double)done / n);
+            int got = stream.Read(bl, br, Math.Min(block, n - done));
+            if (got == 0) break;
+            Array.Copy(bl, 0, outL, done, got);
+            Array.Copy(br, 0, outR, done, got);
+            done += got;
         }
 
         double protectDb = 0;
@@ -243,7 +124,6 @@ public static class Renderer
     /// </summary>
     public const double PitchPanMaxSwingSec = 0.0002;
 
-    private static double Wrap(double phase) => phase - Math.Floor(phase);
 }
 
 /// <summary>Standard RBJ-cookbook biquad filter (Direct Form I).</summary>
@@ -307,6 +187,8 @@ internal sealed class FractionalDelay
     private int _write;
 
     public FractionalDelay(int size) { _buf = new double[Math.Max(8, size)]; }
+
+    public void Clear() { Array.Clear(_buf); _write = 0; }
 
     public double Process(double x, double delaySamples)
     {

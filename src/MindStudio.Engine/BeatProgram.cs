@@ -43,6 +43,55 @@ public sealed class BeatProgram
 
     public BeatProgram Clone() => new() { Nodes = Nodes.Select(n => new BeatNode(n.TimeSec, n.Hz)).ToList() };
 
+    /// <summary>
+    /// How many beat cycles have gone by from 0 to <paramref name="t"/> seconds, with the rate clamped to
+    /// MinHz..MaxHz as the renderer does. Lets playback jump anywhere and stay exactly in step with the beat.
+    /// </summary>
+    public double CyclesUntil(double t)
+    {
+        if (t <= 0) return 0;
+        if (Nodes.Count == 0) return 10.0 * t;
+
+        // Same shape as HzAt: flat before the first point, straight lines between points, flat after the last.
+        double sum = 0, prevT = 0, prevHz = Nodes[0].Hz;
+        foreach (var n in Nodes)
+        {
+            double nt = Math.Max(n.TimeSec, prevT);
+            if (nt > prevT)
+            {
+                double end = Math.Min(nt, t);
+                double hzEnd = prevHz + (n.Hz - prevHz) * (end - prevT) / (nt - prevT);
+                sum += ClampedLineIntegral(prevHz, hzEnd, end - prevT);
+                if (t <= nt) return sum;
+            }
+            prevT = nt; prevHz = n.Hz;
+        }
+        return sum + ClampedLineIntegral(prevHz, prevHz, t - prevT);
+    }
+
+    /// <summary>Exact integral over dt seconds of a line from a to b, clamped to MinHz..MaxHz.</summary>
+    private static double ClampedLineIntegral(double a, double b, double dt)
+    {
+        if (dt <= 0) return 0;
+        // Split where the line crosses the limits; each piece is then flat or straight.
+        var cuts = new List<double> { 0, 1 };
+        if (b != a)
+            foreach (double lim in new[] { MinHz, MaxHz })
+            {
+                double u = (lim - a) / (b - a);
+                if (u > 0 && u < 1) cuts.Add(u);
+            }
+        cuts.Sort();
+        double sum = 0;
+        for (int i = 1; i < cuts.Count; i++)
+        {
+            double u0 = cuts[i - 1], u1 = cuts[i];
+            double v0 = Math.Clamp(a + (b - a) * u0, MinHz, MaxHz), v1 = Math.Clamp(a + (b - a) * u1, MinHz, MaxHz);
+            sum += 0.5 * (v0 + v1) * (u1 - u0);
+        }
+        return sum * dt;
+    }
+
     /// <summary>Stretches node times so the last node lands at <paramref name="newLengthSec"/>.</summary>
     public void Rescale(double oldLengthSec, double newLengthSec)
     {

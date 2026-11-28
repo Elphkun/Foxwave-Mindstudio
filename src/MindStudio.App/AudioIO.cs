@@ -5,112 +5,232 @@ using NAudio.Wave.SampleProviders;
 
 namespace MindStudio.App;
 
-/// <summary>Reading music files into memory and writing finished renders back out.</summary>
+/// <summary>What the app needs to know about a music file without decoding it.</summary>
+internal sealed record MusicInfo(string Path, double DurationSec, int SampleRate);
+
+/// <summary>Opening music files as streams and writing finished sessions out. Nothing here holds a whole song in memory.</summary>
 internal static class AudioIO
 {
     public const string OpenFilter = "Audio files|*.mp3;*.wav;*.flac;*.m4a;*.aac;*.wma;*.aif;*.aiff|All files|*.*";
 
-    /// <summary>Decodes any format Windows can read into a stereo float buffer (mono is copied to both ears).</summary>
-    public static StereoBuffer Load(string path)
+    /// <summary>Reads a file's length and sample rate (fast: it doesn't decode the audio).</summary>
+    public static MusicInfo Probe(string path)
     {
-        using var reader = new AudioFileReader(path);
-        int channels = reader.WaveFormat.Channels;
-        int sampleRate = reader.WaveFormat.SampleRate;
+        using var src = new FileSource(path);
+        return new MusicInfo(path, (double)src.LengthFrames / src.SampleRate, src.SampleRate);
+    }
 
-        // AudioFileReader.Length is the decoded float stream's size in bytes; use it as a first guess.
-        int guess = (int)Math.Clamp(reader.Length / 4 / channels, sampleRate, int.MaxValue / 4);
-        var left = new float[guess];
-        var right = new float[guess];
-        int frames = 0;
-
-        var chunk = new float[sampleRate * channels];
-        int read;
-        while ((read = reader.Read(chunk, 0, chunk.Length)) > 0)
+    /// <summary>
+    /// Streams a whole session through the entrainment and the limiter into a 16-bit WAV or a 320 kbps MP3.
+    /// Runs on the calling thread; cancelling stops early and deletes the half-written file.
+    /// </summary>
+    public static ExportResult Export(IStereoSource source, BeatProgram program, EntrainmentSettings settings,
+                                      string path, bool mp3, IProgress<double>? progress, CancellationToken cancel)
+    {
+        var provider = new ExportProvider(source, program, settings, progress, cancel);
+        try
         {
-            int got = read / channels;
-            if (frames + got > left.Length)
-            {
-                int newSize = Math.Max(left.Length * 2, frames + got);
-                Array.Resize(ref left, newSize);
-                Array.Resize(ref right, newSize);
-            }
-            for (int f = 0; f < got; f++)
-            {
-                int i = f * channels;
-                left[frames + f] = chunk[i];
-                right[frames + f] = channels > 1 ? chunk[i + 1] : chunk[i];
-            }
-            frames += got;
+            if (mp3) MediaFoundationEncoder.EncodeToMp3(new SampleToWaveProvider16(provider), path, 320000);
+            else WaveFileWriter.CreateWaveFile16(path, provider);
         }
-
-        Array.Resize(ref left, frames);
-        Array.Resize(ref right, frames);
-        return new StereoBuffer(left, right, sampleRate);
+        catch when (provider.Cancelled)
+        {
+            // The encoder may complain about the early end; the cancel is what matters.
+        }
+        if (provider.Cancelled)
+        {
+            TryDelete(path);
+            return new ExportResult(true, 1.0, 0, 0);
+        }
+        progress?.Report(1.0);
+        return new ExportResult(false, provider.Limiter?.MinGain ?? 1.0, provider.Limiter?.FramesLimited ?? 0, provider.FramesWritten);
     }
 
-    public static void SaveWav(StereoBuffer audio, string path)
+    private static void TryDelete(string path)
     {
-        var provider = new BufferSampleProvider(audio);
-        WaveFileWriter.CreateWaveFile16(path, provider);
+        try { if (File.Exists(path)) File.Delete(path); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+    }
+}
+
+internal sealed record ExportResult(bool Cancelled, double LimiterMinGain, long FramesLimited, long FramesWritten);
+
+/// <summary>
+/// A music file decoded on the fly (MP3, WAV, FLAC, M4A, ... via Windows). Mono plays in both ears;
+/// files with more than two channels use the first two.
+/// </summary>
+internal sealed class FileSource : IStereoSource, IDisposable
+{
+    private readonly AudioFileReader _reader;
+    private readonly int _channels;
+    private float[] _scratch = Array.Empty<float>();
+    private long _pos;
+
+    public FileSource(string path)
+    {
+        _reader = new AudioFileReader(path);
+        _channels = _reader.WaveFormat.Channels;
+        SampleRate = _reader.WaveFormat.SampleRate;
+        LengthFrames = _reader.Length / sizeof(float) / _channels;
     }
 
-    /// <summary>320 kbps constant bit rate, using the MP3 encoder built into Windows 8 and later.</summary>
-    public static void SaveMp3(StereoBuffer audio, string path)
+    public int SampleRate { get; }
+    public long LengthFrames { get; }
+
+    public long Position
     {
-        var provider = new BufferSampleProvider(audio);
-        MediaFoundationEncoder.EncodeToMp3(new SampleToWaveProvider16(provider), path, 320000);
+        get => _pos;
+        set
+        {
+            _pos = Math.Clamp(value, 0, LengthFrames);
+            _reader.Position = _pos * sizeof(float) * _channels;
+        }
+    }
+
+    public int Read(float[] left, float[] right, int count)
+    {
+        int want = count * _channels;
+        if (_scratch.Length < want) _scratch = new float[want];
+        int got = 0;
+        while (got < want)
+        {
+            int r = _reader.Read(_scratch, got, want - got);
+            if (r <= 0) break;
+            got += r;
+        }
+        int frames = got / _channels;
+        for (int f = 0; f < frames; f++)
+        {
+            int i = f * _channels;
+            left[f] = _scratch[i];
+            right[f] = _channels > 1 ? _scratch[i + 1] : _scratch[i];
+        }
+        _pos += frames;
+        return frames;
+    }
+
+    public void Dispose() => _reader.Dispose();
+}
+
+/// <summary>
+/// Live playback: pulls audio through the entrainment stream as the sound card asks for it, so settings and
+/// beat-program changes are heard within a block, with nothing to re-render. Seeking happens on the audio thread
+/// at the start of the next block.
+/// </summary>
+internal sealed class StreamPlayer : ISampleProvider
+{
+    private readonly EntrainmentStream _stream;
+    private readonly PeakLimiter? _limiter;
+    private float[] _l = new float[4096], _r = new float[4096];
+    private long _pendingSeek = -1;
+
+    public StreamPlayer(EntrainmentStream stream, bool limit)
+    {
+        _stream = stream;
+        _limiter = limit ? new PeakLimiter(stream.SampleRate) : null;
+        WaveFormat = WaveFormat.CreateIeeeFloatWaveFormat(stream.SampleRate, 2);
+    }
+
+    public WaveFormat WaveFormat { get; }
+    public EntrainmentStream Stream => _stream;
+    public long PositionFrames => Interlocked.Read(ref _pendingSeek) is var p && p >= 0 ? p : _stream.Position;
+    public long LengthFrames => _stream.LengthFrames;
+
+    /// <summary>Asks for a jump; the audio thread does it before the next block.</summary>
+    public void Seek(long frame) => Interlocked.Exchange(ref _pendingSeek, Math.Clamp(frame, 0, LengthFrames));
+
+    public int Read(float[] buffer, int offset, int count)
+    {
+        long seek = Interlocked.Exchange(ref _pendingSeek, -1);
+        if (seek >= 0) _stream.Seek(seek);
+
+        int frames = count / 2;
+        if (_l.Length < frames) { _l = new float[frames]; _r = new float[frames]; }
+        int n = _stream.Read(_l, _r, frames);
+        if (n <= 0) return 0;
+        _limiter?.Process(_l, _r, n);
+        for (int f = 0; f < n; f++)
+        {
+            buffer[offset + 2 * f] = _l[f];
+            buffer[offset + 2 * f + 1] = _r[f];
+        }
+        return n * 2;
     }
 }
 
 /// <summary>
-/// Plays a <see cref="StereoBuffer"/>. The buffer can be swapped while playing (after a re-render)
-/// without losing the position, and <see cref="Bypass"/> flips to the original music for A/B comparison.
+/// Feeds an export: the whole session through the stream and the limiter, as fast as the encoder takes it.
+/// The limiter's few milliseconds of look-ahead are trimmed from the start and flushed at the end, so the file
+/// lines up exactly with the music.
 /// </summary>
-internal sealed class BufferSampleProvider : ISampleProvider
+internal sealed class ExportProvider : ISampleProvider
 {
-    private readonly object _lock = new();
-    private StereoBuffer _processed;
-    private StereoBuffer? _original;
-    private long _position; // in frames
+    private readonly EntrainmentStream _stream;
+    private readonly IProgress<double>? _progress;
+    private readonly CancellationToken _cancel;
+    private float[] _l = new float[8192], _r = new float[8192];
+    private float[] _pendL = Array.Empty<float>(), _pendR = Array.Empty<float>();
+    private int _pendStart, _pendCount;
+    private int _skip;          // limiter latency still to drop from the start
+    private bool _flushed;
+    private long _lastReport = -1;
+
+    public ExportProvider(IStereoSource source, BeatProgram program, EntrainmentSettings settings,
+                          IProgress<double>? progress, CancellationToken cancel)
+    {
+        _stream = new EntrainmentStream(source, program, settings);
+        Limiter = settings.PreventClipping ? new PeakLimiter(source.SampleRate) : null;
+        _skip = Limiter?.LatencyFrames ?? 0;
+        _progress = progress;
+        _cancel = cancel;
+        WaveFormat = WaveFormat.CreateIeeeFloatWaveFormat(source.SampleRate, 2);
+    }
 
     public WaveFormat WaveFormat { get; }
-    public bool Bypass { get; set; }
-
-    public BufferSampleProvider(StereoBuffer processed, StereoBuffer? original = null)
-    {
-        _processed = processed;
-        _original = original;
-        WaveFormat = WaveFormat.CreateIeeeFloatWaveFormat(processed.SampleRate, 2);
-    }
-
-    public void Swap(StereoBuffer processed, StereoBuffer? original)
-    {
-        lock (_lock) { _processed = processed; _original = original; }
-    }
-
-    public long PositionFrames
-    {
-        get { lock (_lock) return _position; }
-        set { lock (_lock) _position = Math.Clamp(value, 0, _processed.Length); }
-    }
-
-    public int LengthFrames { get { lock (_lock) return _processed.Length; } }
+    public PeakLimiter? Limiter { get; }
+    public bool Cancelled { get; private set; }
+    public long FramesWritten { get; private set; }
 
     public int Read(float[] buffer, int offset, int count)
     {
-        lock (_lock)
+        if (_cancel.IsCancellationRequested) { Cancelled = true; return 0; }
+        int wantFrames = count / 2;
+        int written = 0;
+        while (written < wantFrames)
         {
-            var src = Bypass && _original != null && _original.Length == _processed.Length ? _original : _processed;
-            int frames = (int)Math.Min(count / 2, src.Length - _position);
-            if (frames <= 0) return 0;
-            int p = (int)_position;
-            for (int f = 0; f < frames; f++)
+            if (_pendCount == 0 && !Refill()) break;
+            int take = Math.Min(_pendCount, wantFrames - written);
+            for (int f = 0; f < take; f++)
             {
-                buffer[offset + 2 * f] = src.Left[p + f];
-                buffer[offset + 2 * f + 1] = src.Right[p + f];
+                buffer[offset + 2 * (written + f)] = _pendL[_pendStart + f];
+                buffer[offset + 2 * (written + f) + 1] = _pendR[_pendStart + f];
             }
-            _position += frames;
-            return frames * 2;
+            _pendStart += take; _pendCount -= take; written += take;
         }
+        FramesWritten += written;
+        long pct = _stream.LengthFrames > 0 ? _stream.Position * 200 / _stream.LengthFrames : 0;
+        if (pct != _lastReport) { _lastReport = pct; _progress?.Report(Math.Min(1.0, pct / 200.0)); }
+        return written * 2;
+    }
+
+    /// <summary>Processes the next block into the pending buffer. False when everything has been written.</summary>
+    private bool Refill()
+    {
+        int n = _stream.Read(_l, _r, _l.Length);
+        if (n == 0)
+        {
+            if (Limiter == null || _flushed) return false;
+            _flushed = true;
+            n = Limiter.LatencyFrames;
+            if (_l.Length < n) { _l = new float[n]; _r = new float[n]; }
+            Limiter.Flush(_l, _r);
+        }
+        else Limiter?.Process(_l, _r, n);
+
+        int start = Math.Min(_skip, n);
+        _skip -= start;
+        _pendL = _l; _pendR = _r;
+        _pendStart = start;
+        _pendCount = n - start;
+        return true;
     }
 }
