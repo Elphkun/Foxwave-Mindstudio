@@ -165,8 +165,10 @@ internal sealed class BandSplitter
 
     public static BandSplitter Create(BandLimit band, int sr)
     {
-        double lo = Math.Clamp(band.LowHz, 20, sr * 0.45);
-        double hi = Math.Clamp(band.HighHz, lo + 10, sr * 0.45);
+        // Keep at least 10 Hz of band below the top limit, so low sample rates with a high band can't invert the range.
+        double top = sr * 0.45;
+        double lo = Math.Clamp(band.LowHz, 20, Math.Max(20, top - 10));
+        double hi = Math.Clamp(band.HighHz, Math.Min(lo + 10, top), Math.Max(top, lo + 10));
         var stages = band.Steep
             ? new[] { Biquad.HighPass(lo, sr), Biquad.HighPass(lo, sr), Biquad.LowPass(hi, sr), Biquad.LowPass(hi, sr) }
             : new[] { Biquad.HighPass(lo, sr), Biquad.LowPass(hi, sr) };

@@ -30,7 +30,9 @@ internal static class AudioIO
         var provider = new ExportProvider(source, program, settings, progress, cancel);
         try
         {
-            if (mp3) MediaFoundationEncoder.EncodeToMp3(new SampleToWaveProvider16(provider), path, 320000);
+            // Windows' MP3 encoder only takes 44.1 or 48 kHz; anything else is resampled to 48 kHz on the way.
+            ISampleProvider mp3Input = source.SampleRate is 44100 or 48000 ? provider : new WdlResamplingSampleProvider(provider, 48000);
+            if (mp3) MediaFoundationEncoder.EncodeToMp3(new SampleToWaveProvider16(mp3Input), path, 320000);
             else WaveFileWriter.CreateWaveFile16(path, provider);
         }
         catch when (provider.Cancelled)
@@ -46,10 +48,55 @@ internal static class AudioIO
         return new ExportResult(false, provider.Limiter?.MinGain ?? 1.0, provider.Limiter?.FramesLimited ?? 0, provider.FramesWritten);
     }
 
+    /// <summary>
+    /// Builds the joined playlist for playback or export. Every song is resampled to the first song's rate,
+    /// trimmed as set, and placed on the timeline with crossfades. Songs open only while they're being heard.
+    /// </summary>
+    public static ChainedSource OpenPlaylist(IReadOnlyList<Song> songs, double crossfadeSec)
+    {
+        var (timeline, openers, gains) = Layout(songs, crossfadeSec);
+        return new ChainedSource(timeline, openers, gains);
+    }
+
+    /// <summary>The playlist's timeline (song starts and total length) without opening anything.</summary>
+    public static PlaylistTimeline Timeline(IReadOnlyList<Song> songs, double crossfadeSec) => Layout(songs, crossfadeSec).Timeline;
+
+    private static (PlaylistTimeline Timeline, List<Func<IStereoSource>> Openers, List<double> Gains) Layout(
+        IReadOnlyList<Song> songs, double crossfadeSec)
+    {
+        int rate = songs.Count > 0 ? songs[0].Info.SampleRate : 44100;
+        var lengths = new List<long>();
+        var openers = new List<Func<IStereoSource>>();
+        var gains = new List<double>();
+        foreach (var song in songs)
+        {
+            int native = song.Info.SampleRate;
+            long nativeFrames = (long)Math.Round(song.Info.DurationSec * native);
+            long trimStart = Math.Clamp((long)Math.Round(song.Entry.TrimStartSec * native), 0, nativeFrames);
+            long trimEnd = Math.Clamp((long)Math.Round(song.Entry.TrimEndSec * native), 0, nativeFrames - trimStart);
+            long keep = Math.Max(0, nativeFrames - trimStart - trimEnd);
+            lengths.Add(native == rate ? keep : (long)Math.Round((double)keep * rate / native));
+            string path = song.Entry.Path;
+            openers.Add(() =>
+            {
+                IStereoSource src = new TrimmedSource(new FileSource(path), trimStart, keep);
+                return native == rate ? src : new ResampledSource(src, rate);
+            });
+            gains.Add(song.Entry.GainDb);
+        }
+        return (new PlaylistTimeline(lengths, crossfadeSec, rate), openers, gains);
+    }
+
     private static void TryDelete(string path)
     {
         try { if (File.Exists(path)) File.Delete(path); } catch (IOException) { } catch (UnauthorizedAccessException) { }
     }
+}
+
+/// <summary>A playlist entry together with what probing the file found.</summary>
+internal sealed record Song(PlaylistEntry Entry, MusicInfo Info)
+{
+    public string Title => System.IO.Path.GetFileNameWithoutExtension(Entry.Path);
 }
 
 internal sealed record ExportResult(bool Cancelled, double LimiterMinGain, long FramesLimited, long FramesWritten);
@@ -232,5 +279,99 @@ internal sealed class ExportProvider : ISampleProvider
         _pendStart = start;
         _pendCount = n - start;
         return true;
+    }
+}
+
+/// <summary>
+/// Changes a source's sample rate on the fly (WDL resampler, good quality). Seeking repositions the source
+/// underneath and restarts the resampler, which settles within a few samples.
+/// </summary>
+internal sealed class ResampledSource : IStereoSource, IDisposable
+{
+    private readonly IStereoSource _inner;
+    private ISampleProvider _resampler;
+    private float[] _scratch = Array.Empty<float>();
+    private long _pos;
+
+    public ResampledSource(IStereoSource inner, int outRate)
+    {
+        _inner = inner;
+        SampleRate = outRate;
+        LengthFrames = (long)Math.Round((double)inner.LengthFrames * outRate / inner.SampleRate);
+        _resampler = Build();
+    }
+
+    public int SampleRate { get; }
+    public long LengthFrames { get; }
+
+    public long Position
+    {
+        get => _pos;
+        set
+        {
+            // Restart the resampler a little early and throw away its first output, so its filter is already full
+            // when the wanted sample comes out. The restart point is chosen so both rates line up on whole samples,
+            // which makes the result match an uninterrupted read.
+            long target = Math.Clamp(value, 0, LengthFrames);
+            int inRate = _inner.SampleRate, outRate = SampleRate;
+            long g = Gcd(inRate, outRate), inStep = inRate / g, outStep = outRate / g;
+            long targetIn = target * inRate / outRate;
+            long startIn = Math.Max(0, (targetIn - PreRollFrames) / inStep * inStep);
+            long startOut = startIn / inStep * outStep;
+            _inner.Position = startIn;
+            _resampler = Build();
+            _pos = startOut;
+            var junkL = new float[4096];
+            var junkR = new float[4096];
+            while (_pos < target)
+            {
+                int n = Read(junkL, junkR, (int)Math.Min(junkL.Length, target - _pos));
+                if (n == 0) break;
+            }
+        }
+    }
+
+    private const long PreRollFrames = 512;
+    private static long Gcd(long a, long b) { while (b != 0) (a, b) = (b, a % b); return a; }
+
+    private ISampleProvider Build() => new WdlResamplingSampleProvider(new InterleavedProvider(_inner), SampleRate);
+
+    public int Read(float[] left, float[] right, int count)
+    {
+        int n = (int)Math.Min(count, LengthFrames - _pos);
+        if (n <= 0) return 0;
+        int want = n * 2;
+        if (_scratch.Length < want) _scratch = new float[want];
+        int got = 0;
+        while (got < want)
+        {
+            int r = _resampler.Read(_scratch, got, want - got);
+            if (r <= 0) break;
+            got += r;
+        }
+        int frames = got / 2;
+        for (int f = 0; f < frames; f++) { left[f] = _scratch[2 * f]; right[f] = _scratch[2 * f + 1]; }
+        _pos += frames;
+        return frames;
+    }
+
+    public void Dispose() => (_inner as IDisposable)?.Dispose();
+
+    /// <summary>Presents an <see cref="IStereoSource"/> to NAudio as interleaved stereo floats.</summary>
+    private sealed class InterleavedProvider : ISampleProvider
+    {
+        private readonly IStereoSource _src;
+        private float[] _l = new float[4096], _r = new float[4096];
+        public InterleavedProvider(IStereoSource src) { _src = src; WaveFormat = WaveFormat.CreateIeeeFloatWaveFormat(src.SampleRate, 2); }
+        public WaveFormat WaveFormat { get; }
+
+        public int Read(float[] buffer, int offset, int count)
+        {
+            int frames = count / 2;
+            if (_l.Length < frames) { _l = new float[frames]; _r = new float[frames]; }
+            int n = _src.Read(_l, _r, frames);
+            for (int f = 0; f < n; f++) { buffer[offset + 2 * f] = _l[f]; buffer[offset + 2 * f + 1] = _r[f]; }
+            return n * 2;
+        }
     }
 }

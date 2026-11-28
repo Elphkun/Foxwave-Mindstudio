@@ -9,7 +9,9 @@ internal sealed class MainForm : Form
 
     // State
     private Session _session = new();
-    private MusicInfo? _music;             // the music file (streamed, never fully decoded), or null for tones only
+    private readonly List<Song> _songs = new(); // the playlist and what probing each file found (empty = tones only)
+    private PlaylistTimeline? _timeline;        // where each song sits on the joined timeline, or null for tones only
+    private bool _probing;
     private CancellationTokenSource? _exportCts;
     private bool _loadingUi;
 
@@ -19,7 +21,13 @@ internal sealed class MainForm : Form
     private IDisposable? _playerSource;    // the file decoder feeding playback
 
     // Controls
-    private readonly Label _musicLabel = new() { AutoSize = true, UseMnemonic = false, Text = "No music loaded: tones only", Padding = new Padding(0, 7, 12, 0) };
+    private readonly ListView _songList = new()
+    {
+        View = View.Details, FullRowSelect = true, HideSelection = false, AllowDrop = true, MultiSelect = true,
+        HeaderStyle = ColumnHeaderStyle.Nonclickable, Dock = DockStyle.Fill,
+    };
+    private readonly NumericUpDown _crossfade = new() { Minimum = 0, Maximum = 20, DecimalPlaces = 1, Increment = 0.5m, Width = 56 };
+    private readonly Label _playlistTotal = new() { AutoSize = true, UseMnemonic = false, Padding = new Padding(12, 6, 0, 0), ForeColor = SystemColors.GrayText };
     private readonly NumericUpDown _lengthMin = new() { Minimum = 1, Maximum = 180, Value = 10, Width = 60 };
     private readonly ComboBox _preset = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 220, DropDownWidth = 360, MaxDropDownItems = 24 };
     private readonly Label _presetInfo = new() { AutoSize = true, UseMnemonic = false, Padding = new Padding(8, 6, 0, 0), ForeColor = SystemColors.GrayText };
@@ -68,8 +76,9 @@ internal sealed class MainForm : Form
         _preset.Items.AddRange(LocalMwsPresets().ToArray());
         _preset.Items.Add("Custom");
         ApplySessionToUi();
+        RefreshSongList();
         _preset.SelectedIndex = 0;
-        SetStatus("Open a music file, or press Play to hear tones on their own.");
+        SetStatus("Add music to the playlist (or drop files on it), or press Play to hear tones on their own.");
     }
 
     /// <summary>
@@ -98,22 +107,51 @@ internal sealed class MainForm : Form
 
     private void BuildLayout()
     {
-        var openMusic = new Button { Text = "Open music…", AutoSize = true };
-        var clearMusic = new Button { Text = "Tones only", AutoSize = true };
         var openSession = new Button { Text = "Open session…", AutoSize = true };
         var saveSession = new Button { Text = "Save session…", AutoSize = true };
-        openMusic.Click += async (_, _) => await OpenMusicAsync();
-        clearMusic.Click += (_, _) => ClearMusic();
         openSession.Click += async (_, _) => await OpenSessionAsync();
         saveSession.Click += (_, _) => SaveSession();
 
         var top = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(8, 8, 8, 4), WrapContents = false };
         top.Controls.AddRange(new Control[]
         {
-            openMusic, clearMusic, _musicLabel,
             new Label { Text = "Length without music (min):", AutoSize = true, Padding = new Padding(0, 7, 0, 0) }, _lengthMin,
             new Label { Width = 24 }, openSession, saveSession,
         });
+
+        // Left, top: the playlist.
+        var addSongs = new Button { Text = "Add…", AutoSize = true };
+        var removeSongs = new Button { Text = "Remove", AutoSize = true };
+        var songUp = new Button { Text = "▲ Up", AutoSize = true };
+        var songDown = new Button { Text = "▼ Down", AutoSize = true };
+        var clearSongs = new Button { Text = "Clear", AutoSize = true };
+        addSongs.Click += async (_, _) => await AddSongsDialogAsync();
+        removeSongs.Click += (_, _) => RemoveSelectedSongs();
+        songUp.Click += (_, _) => MoveSelectedSongs(-1);
+        songDown.Click += (_, _) => MoveSelectedSongs(+1);
+        clearSongs.Click += (_, _) => ClearPlaylist();
+        _songList.Columns.Add("#", 34, HorizontalAlignment.Right);
+        _songList.Columns.Add("Song", 240);
+        _songList.Columns.Add("Length", 70, HorizontalAlignment.Right);
+        _songList.Columns.Add("Starts at", 76, HorizontalAlignment.Right);
+        _songList.ClientSizeChanged += (_, _) =>
+        {
+            int others = _songList.Columns[0].Width + _songList.Columns[2].Width + _songList.Columns[3].Width;
+            _songList.Columns[1].Width = Math.Max(80, _songList.ClientSize.Width - others - 2);
+        };
+        var songButtons = new FlowLayoutPanel { Dock = DockStyle.Right, FlowDirection = FlowDirection.TopDown, AutoSize = true, WrapContents = false, Padding = new Padding(6, 0, 0, 0) };
+        songButtons.Controls.AddRange(new Control[] { addSongs, removeSongs, songUp, songDown, clearSongs });
+        foreach (Control b in songButtons.Controls) b.MinimumSize = new Size(LogicalToDeviceUnits(84), 0);
+        var songFooter = new FlowLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true, WrapContents = false, Padding = new Padding(0, 4, 0, 0) };
+        songFooter.Controls.AddRange(new Control[]
+        {
+            new Label { Text = "Crossfade between songs (s):", AutoSize = true, Padding = new Padding(0, 6, 0, 0) }, _crossfade, _playlistTotal,
+        });
+        var playlistBox = new GroupBox { Text = "Music (plays in order, crossfaded; drop files here; empty = tones only)", Dock = DockStyle.Fill, Padding = new Padding(8) };
+        playlistBox.Controls.Add(songFooter);
+        playlistBox.Controls.Add(songButtons);
+        playlistBox.Controls.Add(_songList);
+        _songList.BringToFront();
 
         // Left: the beat program.
         var programTop = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, WrapContents = false };
@@ -189,7 +227,12 @@ internal sealed class MainForm : Form
             float want = Math.Max(LogicalToDeviceUnits(440), middle.ClientSize.Width * 0.4f);
             if (Math.Abs(middle.ColumnStyles[1].Width - want) > 1) middle.ColumnStyles[1].Width = want;
         };
-        middle.Controls.Add(programBox, 0, 0);
+        var left = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, Margin = Padding.Empty };
+        left.RowStyles.Add(new RowStyle(SizeType.Absolute, LogicalToDeviceUnits(190)));
+        left.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        left.Controls.Add(playlistBox, 0, 0);
+        left.Controls.Add(programBox, 0, 1);
+        middle.Controls.Add(left, 0, 0);
         middle.Controls.Add(right, 1, 0);
 
         var bottom = new FlowLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true, Padding = new Padding(8, 6, 8, 8), WrapContents = false };
@@ -274,14 +317,25 @@ internal sealed class MainForm : Form
         };
         _lengthMin.ValueChanged += (_, _) =>
         {
-            if (_loadingUi || _music != null) return;
+            if (_loadingUi || _songs.Count > 0) return;
             double old = _session.LengthSec;
             _session.LengthSec = (double)_lengthMin.Value * 60;
-            _session.Program.Rescale(old, _session.LengthSec);
-            _editor.LengthSec = _session.LengthSec;
-            _editor.Program = _session.Program;
+            _editor.Rescale(old, _session.LengthSec); // stretches the points and the undo history together
             SettingsChanged();
         };
+        _crossfade.ValueChanged += (_, _) =>
+        {
+            if (_loadingUi) return;
+            _session.Playlist.CrossfadeSec = (double)_crossfade.Value;
+            PlaylistChanged();
+        };
+        _songList.DragEnter += (_, e) =>
+            e.Effect = e.Data?.GetDataPresent(DataFormats.FileDrop) == true && !_probing ? DragDropEffects.Copy : DragDropEffects.None;
+        _songList.DragDrop += async (_, e) =>
+        {
+            if (e.Data?.GetData(DataFormats.FileDrop) is string[] files) await AddSongsAsync(files);
+        };
+        _songList.KeyDown += (_, e) => { if (e.KeyCode == Keys.Delete) { RemoveSelectedSongs(); e.Handled = true; } };
 
         foreach (var row in new Control[] { _volumeRow, _filterRow, _stereoRow, _pitchRow, _tone1, _tone2 })
             ((IChangeNotifier)row).Changed += (_, _) => { if (!_loadingUi) { ReadUiIntoSession(); SettingsChanged(); } };
@@ -321,7 +375,7 @@ internal sealed class MainForm : Form
 
     // ───────────────────────────── session <-> UI ─────────────────────────────
 
-    private double CurrentLength() => _music?.DurationSec ?? _session.LengthSec;
+    private double CurrentLength() => _timeline != null ? (double)_timeline.TotalFrames / _timeline.SampleRate : _session.LengthSec;
 
     private void ApplySessionToUi()
     {
@@ -345,6 +399,7 @@ internal sealed class MainForm : Form
             _easeIn.Value = (decimal)Math.Clamp(s.EaseInSec, 0, 600);
             _easeOut.Value = (decimal)Math.Clamp(s.EaseOutSec, 0, 600);
             _lengthMin.Value = (decimal)Math.Clamp(Math.Round(_session.LengthSec / 60), 1, 180);
+            _crossfade.Value = (decimal)Math.Clamp(_session.Playlist.CrossfadeSec, 0, 20);
             _editor.LengthSec = CurrentLength();
             _editor.Program = _session.Program;
         }
@@ -377,49 +432,156 @@ internal sealed class MainForm : Form
 
     // ───────────────────────────── files ─────────────────────────────
 
-    private async Task OpenMusicAsync(string? path = null)
+    private async Task AddSongsDialogAsync()
     {
-        if (path == null)
-        {
-            using var dlg = new OpenFileDialog { Filter = AudioIO.OpenFilter, Title = "Choose music or a soundscape" };
-            if (dlg.ShowDialog(this) != DialogResult.OK) return;
-            path = dlg.FileName;
-        }
-        StopPlayback();
-        SetBusy(true, $"Loading {Path.GetFileName(path)}…");
-        try
-        {
-            var music = await Task.Run(() => AudioIO.Probe(path));
-            double old = CurrentLength();
-            _music = music;
-            _session.MusicPath = path;
-            _session.Program.Rescale(old, music.DurationSec);
-            _editor.LengthSec = music.DurationSec;
-            _editor.Program = _session.Program;
-            _lengthMin.Enabled = false;
-            _musicLabel.Text = $"{Path.GetFileName(path)}  ({FormatTime(music.DurationSec)}, {music.SampleRate} Hz)";
-            SetStatus("Music loaded. The beat program was stretched to fit it.");
-        }
-        catch (Exception ex)
-        {
-            ShowError($"Couldn't read that file. Windows may not have a decoder for it; try MP3 or WAV.\n\n{ex.Message}");
-        }
-        finally { SetBusy(false); }
+        using var dlg = new OpenFileDialog { Filter = AudioIO.OpenFilter, Title = "Add music or soundscapes", Multiselect = true };
+        if (dlg.ShowDialog(this) != DialogResult.OK) return;
+        await AddSongsAsync(dlg.FileNames);
     }
 
-    private void ClearMusic()
+    /// <summary>Probes the files in the background and adds the readable ones to the end of the playlist.</summary>
+    private async Task AddSongsAsync(IEnumerable<string> paths)
     {
-        StopPlayback();
-        double old = CurrentLength();
-        _music = null;
-        _session.MusicPath = null;
-        _session.LengthSec = (double)_lengthMin.Value * 60;
-        _session.Program.Rescale(old, _session.LengthSec);
-        _editor.LengthSec = _session.LengthSec;
-        _editor.Program = _session.Program;
-        _lengthMin.Enabled = true;
-        _musicLabel.Text = "No music loaded: tones only";
+        if (_probing) return;
+        var entries = paths.Where(File.Exists).Select(p => new PlaylistEntry { Path = Path.GetFullPath(p) }).ToList();
+        if (entries.Count == 0) return;
+        var (songs, problems) = await ProbeAsync(entries);
+        if (songs.Count > 0)
+        {
+            _songs.AddRange(songs);
+            PlaylistChanged();
+            SetStatus(songs.Count == 1 ? $"Added {songs[0].Title}. The beat program was stretched to fit." : $"Added {songs.Count} songs. The beat program was stretched to fit.");
+        }
+        ReportSkipped(problems);
+    }
+
+    /// <summary>Reads each file's length and sample rate off the UI thread, with progress. Unreadable files are listed, not added.</summary>
+    private async Task<(List<Song> Songs, List<string> Problems)> ProbeAsync(IReadOnlyList<PlaylistEntry> entries)
+    {
+        var songs = new List<Song>();
+        var problems = new List<string>();
+        _probing = true;
+        SetBusy(true);
+        try
+        {
+            for (int i = 0; i < entries.Count; i++)
+            {
+                var e = entries[i];
+                SetStatus($"Reading {i + 1} of {entries.Count}: {Path.GetFileName(e.Path)}…");
+                _progress.Value = (int)(100.0 * i / entries.Count);
+                try
+                {
+                    var info = await Task.Run(() => AudioIO.Probe(e.Path));
+                    if (info.DurationSec < 0.5) problems.Add($"{Path.GetFileName(e.Path)}: too short.");
+                    else songs.Add(new Song(e, info));
+                }
+                catch (Exception ex)
+                {
+                    problems.Add($"{Path.GetFileName(e.Path)}: {ex.Message}");
+                }
+            }
+        }
+        finally
+        {
+            _probing = false;
+            SetBusy(false);
+        }
+        return (songs, problems);
+    }
+
+    private void ReportSkipped(List<string> problems)
+    {
+        if (problems.Count == 0) return;
+        MessageBox.Show(this,
+            "These files couldn't be read and were left out. Windows may not have a decoder for them, or they may be copy-protected; MP3, WAV and FLAC always work.\n\n• "
+            + string.Join("\n• ", problems),
+            "Some files were skipped", MessageBoxButtons.OK, MessageBoxIcon.Information);
+    }
+
+    private void RemoveSelectedSongs()
+    {
+        var idx = _songList.SelectedIndices.Cast<int>().OrderByDescending(i => i).ToList();
+        if (idx.Count == 0) return;
+        foreach (int i in idx) _songs.RemoveAt(i);
+        PlaylistChanged();
+        SetStatus(_songs.Count == 0 ? "Playlist empty: tones only." : "Removed. The beat program was stretched to fit.");
+    }
+
+    /// <summary>Moves the selected songs up or down one place, keeping them selected.</summary>
+    private void MoveSelectedSongs(int dir)
+    {
+        var idx = _songList.SelectedIndices.Cast<int>().OrderBy(i => i).ToList();
+        if (idx.Count == 0) return;
+        if (dir < 0 && idx[0] == 0 || dir > 0 && idx[^1] == _songs.Count - 1) return;
+        var selected = new HashSet<Song>(idx.Select(i => _songs[i]));
+        foreach (int i in dir < 0 ? idx : Enumerable.Reverse(idx))
+        {
+            (_songs[i], _songs[i + dir]) = (_songs[i + dir], _songs[i]);
+        }
+        PlaylistChanged();
+        for (int i = 0; i < _songs.Count; i++) _songList.Items[i].Selected = selected.Contains(_songs[i]);
+    }
+
+    private void ClearPlaylist()
+    {
+        if (_songs.Count == 0) return;
+        _songs.Clear();
+        PlaylistChanged();
         SetStatus("Tones only. Switch on a tone layer on the right, then Play.");
+    }
+
+    /// <summary>
+    /// After any playlist edit: rebuild the timeline, stretch the beat program (and its undo history) to the new
+    /// length, refresh the list and markers, and if playing, carry on from the same moment with the new playlist.
+    /// </summary>
+    private void PlaylistChanged(bool stretch = true)
+    {
+        double old = CurrentLength();
+        double? playingAt = _player != null ? (double)_player.PositionFrames / _player.WaveFormat.SampleRate : null;
+
+        _session.Playlist.Entries = _songs.Select(s => s.Entry).ToList();
+        _timeline = _songs.Count > 0 ? AudioIO.Timeline(_songs, _session.Playlist.CrossfadeSec) : null;
+        double now = CurrentLength();
+        if (stretch) _editor.Rescale(old, now); else _editor.LengthSec = now;
+        _lengthMin.Enabled = _songs.Count == 0;
+        RefreshSongList();
+
+        if (playingAt is { } t) StartPlayback(Math.Min(t, Math.Max(0, now - 1)));
+    }
+
+    /// <summary>Redraws the song list, the total and the graph markers from the current timeline.</summary>
+    private void RefreshSongList()
+    {
+        _songList.BeginUpdate();
+        try
+        {
+            _songList.Items.Clear();
+            for (int i = 0; i < _songs.Count; i++)
+            {
+                double rate = _timeline!.SampleRate;
+                var item = new ListViewItem((i + 1).ToString());
+                item.SubItems.Add(_songs[i].Title);
+                item.SubItems.Add(FormatTime(_timeline.Lengths[i] / rate));
+                item.SubItems.Add(FormatTime(_timeline.Starts[i] / rate));
+                item.ToolTipText = $"{_songs[i].Entry.Path}\n{_songs[i].Info.SampleRate} Hz";
+                _songList.Items.Add(item);
+            }
+        }
+        finally { _songList.EndUpdate(); }
+        _songList.ShowItemToolTips = true;
+
+        if (_timeline == null)
+        {
+            _playlistTotal.Text = "No music: tones only, for the length set above.";
+            _editor.SongMarkers = Array.Empty<(double, string)>();
+        }
+        else
+        {
+            double rate = _timeline.SampleRate;
+            string resample = _songs.Any(s => s.Info.SampleRate != _timeline.SampleRate) ? $" · resampled to {_timeline.SampleRate} Hz" : "";
+            _playlistTotal.Text = $"{_songs.Count} song{(_songs.Count == 1 ? "" : "s")} · total {FormatTime(_timeline.TotalFrames / rate)}{resample}";
+            _editor.SongMarkers = _songs.Select((s, i) => (_timeline.Starts[i] / rate, s.Title)).ToList();
+        }
     }
 
     private async Task OpenSessionAsync()
@@ -434,29 +596,40 @@ internal sealed class MainForm : Form
             OpenMwsSession(dlg.FileName);
             return;
         }
-        try
+        Session loaded;
+        try { loaded = Session.Load(dlg.FileName); }
+        catch (Exception ex) { ShowError($"Couldn't open that session.\n\n{ex.Message}"); return; }
+
+        StopPlayback();
+        // Songs that moved: ask where they are now; skip any the user can't find.
+        var notFound = new List<string>();
+        foreach (var e in loaded.Playlist.Entries.ToList())
         {
-            StopPlayback();
-            _session = Session.Load(dlg.FileName);
-            _music = null;
-            _lengthMin.Enabled = true;
-            _musicLabel.Text = "No music loaded: tones only";
-            ApplySessionToUi();
-            SetPresetSilently(_preset.Items.Count - 1);
-            _presetInfo.Text = "Loaded from session file.";
-            if (_session.MusicPath is { } mp)
-            {
-                if (File.Exists(mp)) await LoadMusicKeepingProgram(mp);
-                else ShowError($"The session's music file wasn't found:\n{mp}\n\nUse Open music… to pick it again.");
-            }
-            SetStatus($"Opened {Path.GetFileName(dlg.FileName)}.");
+            if (File.Exists(e.Path)) continue;
+            string name = Path.GetFileName(e.Path);
+            using var locate = new OpenFileDialog { Filter = AudioIO.OpenFilter, Title = $"Locate “{name}”", FileName = name };
+            if (locate.ShowDialog(this) == DialogResult.OK) e.Path = locate.FileName;
+            else { loaded.Playlist.Entries.Remove(e); notFound.Add($"{name}: not found."); }
         }
-        catch (Exception ex) { ShowError($"Couldn't open that session.\n\n{ex.Message}"); }
+
+        var (songs, problems) = await ProbeAsync(loaded.Playlist.Entries);
+        _session = loaded;
+        _songs.Clear();
+        _songs.AddRange(songs);
+        _session.Playlist.Entries = songs.Select(s => s.Entry).ToList();
+        _timeline = songs.Count > 0 ? AudioIO.Timeline(songs, _session.Playlist.CrossfadeSec) : null;
+        ApplySessionToUi(); // the saved beat program is used as it is, not stretched
+        _lengthMin.Enabled = _songs.Count == 0;
+        RefreshSongList();
+        SetPresetSilently(_preset.Items.Count - 1);
+        _presetInfo.Text = "Loaded from session file.";
+        SetStatus($"Opened {Path.GetFileName(dlg.FileName)}.");
+        ReportSkipped(notFound.Concat(problems).ToList());
     }
 
     /// <summary>
     /// Imports a Mind WorkStation session. MWS sessions carry no music of their own (their sound beds were MWS files),
-    /// so any music already open stays open and the program is stretched to fit it, the same way presets are.
+    /// so the playlist already open stays open and the program is stretched to fit it, the same way presets are.
     /// </summary>
     private void OpenMwsSession(string path)
     {
@@ -466,20 +639,22 @@ internal sealed class MainForm : Form
 
         StopPlayback();
         var imported = result.Session;
-        if (_music != null)
+        bool hasMusic = _songs.Count > 0;
+        if (hasMusic)
         {
-            imported.Program.Rescale(result.OriginalLengthSec, _music.DurationSec);
-            imported.MusicPath = _session.MusicPath;
+            imported.Program.Rescale(result.OriginalLengthSec, CurrentLength());
+            imported.Playlist = _session.Playlist;
         }
         _session = imported;
         ApplySessionToUi();
-        if (_music == null) _lengthMin.Enabled = true;
+        _lengthMin.Enabled = !hasMusic;
+        RefreshSongList();
         SetPresetSilently(_preset.Items.Count - 1);
         _presetInfo.Text = $"From Mind WorkStation: {result.Title}";
 
-        string lengthNote = _music != null
+        string lengthNote = hasMusic
             ? $"Its {result.OriginalLengthSec / 60:0.#}-minute program was stretched to fit your music."
-            : $"It runs {result.OriginalLengthSec / 60:0.#} minutes as tones only. Open music to entrain it.";
+            : $"It runs {result.OriginalLengthSec / 60:0.#} minutes as tones only. Add music to entrain it.";
         SetStatus($"Imported {Path.GetFileName(path)}. {lengthNote}");
 
         var text = new System.Text.StringBuilder();
@@ -493,21 +668,6 @@ internal sealed class MainForm : Form
         MessageBox.Show(this, text.ToString().Trim(), $"Imported: {result.Title}", MessageBoxButtons.OK, MessageBoxIcon.Information);
     }
 
-    /// <summary>Loads the session's music without stretching its saved beat program.</summary>
-    private async Task LoadMusicKeepingProgram(string path)
-    {
-        SetBusy(true, $"Loading {Path.GetFileName(path)}…");
-        try
-        {
-            _music = await Task.Run(() => AudioIO.Probe(path));
-            _editor.LengthSec = _music.DurationSec;
-            _editor.Program = _session.Program;
-            _lengthMin.Enabled = false;
-            _musicLabel.Text = $"{Path.GetFileName(path)}  ({FormatTime(_music.DurationSec)}, {_music.SampleRate} Hz)";
-        }
-        finally { SetBusy(false); }
-    }
-
     private void SaveSession()
     {
         ReadUiIntoSession();
@@ -519,25 +679,36 @@ internal sealed class MainForm : Form
 
     private string SuggestedName()
     {
-        string baseName = _session.MusicPath != null ? Path.GetFileNameWithoutExtension(_session.MusicPath) : "tones";
+        string baseName = _songs.Count > 0 ? _songs[0].Title + (_songs.Count > 1 ? $" + {_songs.Count - 1} more" : "") : "tones";
         string preset = _preset.SelectedItem is Preset p ? p.Name.Split(' ')[0].ToLowerInvariant() : "custom";
         return $"{baseName} - {preset}";
     }
 
     // ───────────────────────────── render, play, export ─────────────────────────────
 
-    /// <summary>A fresh source for the current session: the music file decoded on the fly, or silence for tones only.</summary>
-    private IStereoSource OpenSource() => _music != null
-        ? new FileSource(_music.Path)
-        : new SilenceSource(_session.LengthSec, DefaultSampleRate);
+    /// <summary>
+    /// A recipe for a fresh source for the current session: the playlist decoded and joined on the fly, or silence for
+    /// tones only. It captures a snapshot, so it can be opened on another thread while the playlist is edited.
+    /// </summary>
+    private Func<IStereoSource> SourceFactory()
+    {
+        if (_songs.Count == 0)
+        {
+            double len = _session.LengthSec;
+            return () => new SilenceSource(len, DefaultSampleRate);
+        }
+        var songs = _songs.ToList();
+        double crossfade = _session.Playlist.CrossfadeSec;
+        return () => AudioIO.OpenPlaylist(songs, crossfade);
+    }
 
     /// <summary>Starts (or restarts) playback from the beginning. Nothing is rendered ahead: audio is made as it plays.</summary>
-    private void StartPlayback()
+    private void StartPlayback(double startSec = 0)
     {
         StopPlayback();
         ReadUiIntoSession();
         IStereoSource source;
-        try { source = OpenSource(); }
+        try { source = SourceFactory()(); }
         catch (Exception ex) { ShowError($"Couldn't open the music for playback.\n\n{ex.Message}"); return; }
 
         try
@@ -549,6 +720,7 @@ internal sealed class MainForm : Form
             var output = _output;
             output.PlaybackStopped += (_, _) => BeginInvoke(() => { if (_output == output) StopPlayback(); });
             output.Init(_player);
+            if (startSec > 0) _player.Seek((long)(startSec * _player.WaveFormat.SampleRate));
             output.Play();
         }
         catch (Exception ex)
@@ -615,6 +787,7 @@ internal sealed class MainForm : Form
         var button = mp3 ? _exportMp3 : _exportWav;
         var other = mp3 ? _exportWav : _exportMp3;
         string label = button.Text;
+        var openSource = SourceFactory();
         var cts = _exportCts = new CancellationTokenSource();
         var progress = new Progress<double>(v => _progress.Value = (int)Math.Round(Math.Clamp(v, 0, 1) * 100));
 
@@ -625,7 +798,7 @@ internal sealed class MainForm : Form
         {
             var result = await Task.Run(() =>
             {
-                var source = OpenSource();
+                var source = openSource();
                 try { return AudioIO.Export(source, program, settings, path, mp3, progress, cts.Token); }
                 finally { (source as IDisposable)?.Dispose(); }
             });

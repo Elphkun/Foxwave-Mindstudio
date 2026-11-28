@@ -105,6 +105,39 @@ internal sealed class BeatProgramEditor : Control
         set { _lengthSec = Math.Max(1, value); Invalidate(); }
     }
 
+    /// <summary>
+    /// The session got longer or shorter (songs added or removed, length changed): stretch every point in
+    /// proportion, and the undo history with it, so Ctrl+Z still works on the new timeline.
+    /// </summary>
+    public void Rescale(double oldLengthSec, double newLengthSec)
+    {
+        if (oldLengthSec > 0 && newLengthSec > 0 && Math.Abs(newLengthSec - oldLengthSec) > 1e-9)
+        {
+            double k = newLengthSec / oldLengthSec;
+            _program.Rescale(oldLengthSec, newLengthSec);
+            foreach (var list in new[] { _undo, _redo })
+                for (int i = 0; i < list.Count; i++)
+                    list[i] = list[i].Select(p => (p.TimeSec * k, p.Hz)).ToList();
+        }
+        LengthSec = newLengthSec;
+    }
+
+    /// <summary>Song starts drawn as thin markers (empty when there's no playlist).</summary>
+    public IReadOnlyList<(double StartSec, string Title)> SongMarkers
+    {
+        get => _markers;
+        set { _markers = value ?? Array.Empty<(double, string)>(); Invalidate(); }
+    }
+    private IReadOnlyList<(double StartSec, string Title)> _markers = Array.Empty<(double, string)>();
+
+    /// <summary>The song playing at <paramref name="t"/>, if any.</summary>
+    private string? SongAt(double t)
+    {
+        string? name = null;
+        foreach (var m in _markers) if (m.StartSec <= t + 1e-6) name = m.Title;
+        return name;
+    }
+
     /// <summary>Negative hides the playhead.</summary>
     public double PlayheadSec
     {
@@ -177,6 +210,25 @@ internal sealed class BeatProgramEditor : Control
             g.DrawString(label, Font, text, Math.Min(x - s.Width / 2, Width - s.Width), plot.Bottom + 6);
         }
 
+        // Song starts: a thin dashed line each, named along the bottom edge (cut short before the next song).
+        if (_markers.Count > 1 || (_markers.Count == 1 && _markers[0].StartSec > 0))
+        {
+            using var mark = new Pen(Color.FromArgb(110, 200, 200, 220), 1f) { DashStyle = DashStyle.Dash };
+            using var markText = new SolidBrush(Color.FromArgb(200, 205, 215));
+            for (int i = 0; i < _markers.Count; i++)
+            {
+                float x = XOf(_markers[i].StartSec);
+                float next = i + 1 < _markers.Count ? XOf(_markers[i + 1].StartSec) : plot.Right;
+                if (_markers[i].StartSec > 0) g.DrawLine(mark, x, plot.Top, x, plot.Bottom);
+                float room = next - x - 6;
+                if (room < 24) continue;
+                string label = $"{i + 1}. {_markers[i].Title}";
+                var size = g.MeasureString(label, Font);
+                var box = new RectangleF(x + 3, plot.Bottom - size.Height - 2, Math.Min(room, size.Width + 2), size.Height);
+                g.DrawString(label, Font, markText, box, new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap });
+            }
+        }
+
         // The beat line, held flat before the first and after the last point.
         var nodes = _program.Nodes;
         if (nodes.Count > 0)
@@ -197,7 +249,7 @@ internal sealed class BeatProgramEditor : Control
                 {
                     string tip = $"{n.Hz:0.##} Hz {BeatProgram.BandName(n.Hz)} at {TimeSpan.FromSeconds(n.TimeSec):m\\:ss}";
                     var s = g.MeasureString(tip, Font);
-                    float tx = Math.Clamp(x + 10, plot.Left, plot.Right - s.Width);
+                    float tx = SafeClamp(x + 10, plot.Left, plot.Right - s.Width);
                     float ty = Math.Max(plot.Top, y - s.Height - 8);
                     using var bg = new SolidBrush(Color.FromArgb(220, 10, 12, 18));
                     g.FillRectangle(bg, tx - 3, ty - 1, s.Width + 6, s.Height + 2);
@@ -214,14 +266,22 @@ internal sealed class BeatProgramEditor : Control
             g.DrawLine(ph, x, plot.Top, x, plot.Bottom);
             double hz = _program.HzAt(_playheadSec);
             string now = $"{hz:0.0} Hz {BeatProgram.BandName(hz)}";
+            if (SongAt(_playheadSec) is { } song) now += $" · {song}";
             var s = g.MeasureString(now, Font);
             using var phText = new SolidBrush(Color.FromArgb(255, 210, 90));
-            g.DrawString(now, Font, phText, Math.Clamp(x + 4, plot.Left, plot.Right - s.Width), plot.Top + 2);
+            // Never wider than the graph: long song names are cut short with "…".
+            float w = Math.Min(s.Width + 2, Math.Max(1, plot.Width - 4));
+            var box = new RectangleF(SafeClamp(x + 4, plot.Left, plot.Right - w), plot.Top + 2, w, s.Height);
+            using var fmt = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
+            g.DrawString(now, Font, phText, box, fmt);
         }
 
         using var border = new Pen(Color.FromArgb(70, 76, 96));
         g.DrawRectangle(border, plot.X, plot.Y, plot.Width, plot.Height);
     }
+
+    /// <summary>Like Math.Clamp, but when the room is too small (hi below lo) it pins to lo instead of throwing.</summary>
+    private static float SafeClamp(float v, float lo, float hi) => hi < lo ? lo : Math.Clamp(v, lo, hi);
 
     private BeatNode? NodeNear(Point p)
     {
