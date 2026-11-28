@@ -353,7 +353,12 @@ public static class MwsImporter
         string t = Regex.Replace(rtf, @"\{\\(fonttbl|colortbl|stylesheet|\*)[^{}]*(\{[^{}]*\}[^{}]*)*\}", "");
         t = Regex.Replace(t, @"\\par[d]?\b ?", m => m.Value.StartsWith("\\pard") ? "" : "\n");
         // MWS used \caps for small capitals ("REQUIRE\caps d devices\caps0"); show those runs in capitals.
-        t = Regex.Replace(t, @"\\caps\b ?(.*?)\\caps0\b ?", m => m.Groups[1].Value.ToUpperInvariant(), RegexOptions.Singleline);
+        // Only the text is capitalised (control words inside the run stay as they are), and "{}" keeps a control word
+        // just before the run (like \b in "\b\caps Description") from swallowing the text that now follows it.
+        t = Regex.Replace(t, @"\\caps\b ?(.*?)\\caps0\b ?",
+            m => "{}" + Regex.Replace(m.Groups[1].Value, @"(\\[a-zA-Z]+-?\d* ?)|([^\\]+)",
+                     w => w.Groups[1].Success ? w.Value : w.Value.ToUpperInvariant()) + "{}",
+            RegexOptions.Singleline);
         t = Regex.Replace(t, @"\\'([0-9a-fA-F]{2})", m => ((char)Convert.ToInt32(m.Groups[1].Value, 16)).ToString());
         t = Regex.Replace(t, @"\\[a-zA-Z]+-?\d* ?", "");
         t = t.Replace("{", "").Replace("}", "").Replace("\\\\", "\\");

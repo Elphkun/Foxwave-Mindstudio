@@ -161,39 +161,111 @@ internal sealed class FileSource : IStereoSource, IDisposable
 /// <summary>
 /// Live playback: pulls audio through the entrainment stream as the sound card asks for it, so settings and
 /// beat-program changes are heard within a block, with nothing to re-render. Seeking happens on the audio thread
-/// at the start of the next block.
+/// at the start of the next block. A changed playlist can be swapped in while playing (<see cref="Replace"/>):
+/// the new stream takes over at the same moment with a 20 ms crossfade, instead of restarting the sound card.
+/// The player owns its sources and disposes them.
 /// </summary>
-internal sealed class StreamPlayer : ISampleProvider
+internal sealed class StreamPlayer : ISampleProvider, IDisposable
 {
-    private readonly EntrainmentStream _stream;
-    private readonly PeakLimiter? _limiter;
-    private float[] _l = new float[4096], _r = new float[4096];
-    private long _pendingSeek = -1;
+    private const double SwapFadeSec = 0.020;
 
-    public StreamPlayer(EntrainmentStream stream, bool limit)
+    private sealed record Swap(EntrainmentStream Stream, IDisposable? Source, long Frame);
+
+    private EntrainmentStream _stream;
+    private IDisposable? _source;
+    private EntrainmentStream? _fadeFrom;      // the stream being faded out after a swap
+    private IDisposable? _fadeFromSource;
+    private int _fadeLeft;
+    private readonly int _fadeFrames;
+    private Swap? _pendingSwap;
+    private readonly PeakLimiter? _limiter;
+    private float[] _l = new float[4096], _r = new float[4096], _fl = new float[4096], _fr = new float[4096];
+    private long _pendingSeek = -1;
+    private readonly object _disposeLock = new();
+    private bool _disposed;
+
+    public StreamPlayer(EntrainmentStream stream, IDisposable? source, bool limit)
     {
         _stream = stream;
+        _source = source;
         _limiter = limit ? new PeakLimiter(stream.SampleRate) : null;
+        _fadeFrames = Math.Max(1, (int)(SwapFadeSec * stream.SampleRate));
         WaveFormat = WaveFormat.CreateIeeeFloatWaveFormat(stream.SampleRate, 2);
     }
 
     public WaveFormat WaveFormat { get; }
-    public EntrainmentStream Stream => _stream;
     public long PositionFrames => Interlocked.Read(ref _pendingSeek) is var p && p >= 0 ? p : _stream.Position;
-    public long LengthFrames => _stream.LengthFrames;
+    public long LengthFrames => (Volatile.Read(ref _pendingSwap)?.Stream ?? _stream).LengthFrames;
+
+    /// <summary>"Hear original" on every stream the player holds.</summary>
+    public bool Bypass
+    {
+        set
+        {
+            _stream.Bypass = value;
+            if (_fadeFrom != null) _fadeFrom.Bypass = value;
+            if (Volatile.Read(ref _pendingSwap) is { } sw) sw.Stream.Bypass = value;
+        }
+    }
+
+    /// <summary>New settings or beat program for every stream the player holds (safe from any thread).</summary>
+    public void Update(BeatProgram program, EntrainmentSettings settings)
+    {
+        _stream.Update(program, settings);
+        _fadeFrom?.Update(program, settings);
+        Volatile.Read(ref _pendingSwap)?.Stream.Update(program, settings);
+    }
 
     /// <summary>Asks for a jump; the audio thread does it before the next block.</summary>
     public void Seek(long frame) => Interlocked.Exchange(ref _pendingSeek, Math.Clamp(frame, 0, LengthFrames));
 
+    /// <summary>
+    /// Hands over a new stream (e.g. after a playlist edit), already positioned at <paramref name="frame"/>.
+    /// The audio thread swaps it in at the next block, catching up for the time it took to prepare.
+    /// It must have the same sample rate as the player.
+    /// </summary>
+    public void Replace(EntrainmentStream stream, IDisposable? source, long frame)
+    {
+        var old = Interlocked.Exchange(ref _pendingSwap, new Swap(stream, source, frame));
+        old?.Source?.Dispose(); // never reached the audio thread
+        lock (_disposeLock) if (_disposed) { Interlocked.Exchange(ref _pendingSwap, null)?.Source?.Dispose(); }
+    }
+
     public int Read(float[] buffer, int offset, int count)
     {
         long seek = Interlocked.Exchange(ref _pendingSeek, -1);
-        if (seek >= 0) _stream.Seek(seek);
+        var swap = Interlocked.Exchange(ref _pendingSwap, null);
+        if (swap != null)
+        {
+            // Catch up: the old stream kept playing while the new one was being prepared.
+            long behind = (seek >= 0 ? seek : _stream.Position) - swap.Frame;
+            if (behind > 0 && behind < WaveFormat.SampleRate * 10L) Skip(swap.Stream, behind);
+            else if (seek >= 0) swap.Stream.Seek(seek);
+            EndFade();
+            _fadeFrom = _stream; _fadeFromSource = _source; _fadeLeft = _fadeFrames;
+            _stream = swap.Stream; _source = swap.Source;
+            seek = -1;
+        }
+        if (seek >= 0) { EndFade(); _stream.Seek(seek); }
 
         int frames = count / 2;
-        if (_l.Length < frames) { _l = new float[frames]; _r = new float[frames]; }
+        if (_l.Length < frames) { _l = new float[frames]; _r = new float[frames]; _fl = new float[frames]; _fr = new float[frames]; }
         int n = _stream.Read(_l, _r, frames);
         if (n <= 0) return 0;
+
+        if (_fadeLeft > 0 && _fadeFrom != null)
+        {
+            int m = _fadeFrom.Read(_fl, _fr, n);
+            for (int f = 0; f < n && _fadeLeft > 0; f++, _fadeLeft--)
+            {
+                double w = 1.0 - (double)_fadeLeft / _fadeFrames; // 0 = old, 1 = new
+                float ol = f < m ? _fl[f] : 0f, or = f < m ? _fr[f] : 0f;
+                _l[f] = (float)(ol + (_l[f] - ol) * w);
+                _r[f] = (float)(or + (_r[f] - or) * w);
+            }
+            if (_fadeLeft == 0) EndFade();
+        }
+
         _limiter?.Process(_l, _r, n);
         for (int f = 0; f < n; f++)
         {
@@ -201,6 +273,34 @@ internal sealed class StreamPlayer : ISampleProvider
             buffer[offset + 2 * f + 1] = _r[f];
         }
         return n * 2;
+    }
+
+    private static void Skip(EntrainmentStream s, long frames)
+    {
+        var jl = new float[4096];
+        var jr = new float[4096];
+        while (frames > 0)
+        {
+            int n = s.Read(jl, jr, (int)Math.Min(jl.Length, frames));
+            if (n == 0) break;
+            frames -= n;
+        }
+    }
+
+    private void EndFade()
+    {
+        _fadeFromSource?.Dispose();
+        _fadeFrom = null; _fadeFromSource = null; _fadeLeft = 0;
+    }
+
+    /// <summary>Call after the sound card has stopped pulling audio.</summary>
+    public void Dispose()
+    {
+        lock (_disposeLock) _disposed = true;
+        Interlocked.Exchange(ref _pendingSwap, null)?.Source?.Dispose();
+        EndFade();
+        _source?.Dispose();
+        _source = null;
     }
 }
 

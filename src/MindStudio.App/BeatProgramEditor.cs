@@ -22,6 +22,18 @@ internal sealed class BeatProgramEditor : Control
 
     public event EventHandler? ProgramChanged;
 
+    /// <summary>The time axis under the graph was clicked or dragged along: jump playback to this many seconds.</summary>
+    public event EventHandler<double>? SeekRequested;
+
+    private bool _scrubbing;
+
+    /// <summary>True when the point is on the time-axis strip below the graph (where clicking seeks).</summary>
+    private bool OnTimeAxis(Point p)
+    {
+        var plot = Plot;
+        return p.Y > plot.Bottom && p.Y <= Height && p.X >= plot.Left - 4 && p.X <= plot.Right + 4;
+    }
+
     public BeatProgramEditor()
     {
         DoubleBuffered = true;
@@ -299,6 +311,14 @@ internal sealed class BeatProgramEditor : Control
     {
         base.OnMouseDown(e);
         Focus();
+        if (e.Button == MouseButtons.Left && OnTimeAxis(e.Location))
+        {
+            // Click (or drag along) the time axis to jump there.
+            _scrubbing = true;
+            Capture = true;
+            SeekRequested?.Invoke(this, TimeAt(e.X));
+            return;
+        }
         var near = NodeNear(e.Location);
         if (e.Button == MouseButtons.Right)
         {
@@ -333,6 +353,11 @@ internal sealed class BeatProgramEditor : Control
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
+        if (_scrubbing)
+        {
+            SeekRequested?.Invoke(this, TimeAt(e.X));
+            return;
+        }
         if (_dragging != null)
         {
             _dragging.TimeSec = Math.Round(TimeAt(e.X), 1);
@@ -342,12 +367,19 @@ internal sealed class BeatProgramEditor : Control
             return;
         }
         var h = NodeNear(e.Location);
-        if (h != _hover) { _hover = h; Cursor = h != null ? Cursors.Hand : Cursors.Cross; Invalidate(); }
+        if (h != _hover) { _hover = h; Invalidate(); }
+        Cursor = h != null || OnTimeAxis(e.Location) ? Cursors.Hand : Cursors.Cross;
     }
 
     protected override void OnMouseUp(MouseEventArgs e)
     {
         base.OnMouseUp(e);
+        if (_scrubbing)
+        {
+            _scrubbing = false;
+            Capture = false;
+            return;
+        }
         if (_dragging != null)
         {
             // Only re-render if the point actually moved; a plain click (or the first half of a double-click) changes nothing.

@@ -129,6 +129,13 @@ public sealed class ChainedSource : IStereoSource, IDisposable
     private readonly double[] _gains;
     private readonly Dictionary<int, IStereoSource> _active = new();
     private readonly Dictionary<int, long> _activePos = new(); // where each open source will read next (song frames)
+    private readonly Dictionary<int, Task<IStereoSource>> _prefetch = new(); // songs being opened ahead of time
+
+    /// <summary>
+    /// How far ahead the next song is opened on a worker thread, so slow decoders (an MP3 scans its whole file
+    /// when it opens) never hold up the audio thread at a join. 0 opens songs only when they're first needed.
+    /// </summary>
+    public double PrefetchSec { get; set; } = 10.0;
     private float[] _tl = new float[4096], _tr = new float[4096], _rl = new float[4096], _rr = new float[4096];
     private long _pos;
 
@@ -197,14 +204,31 @@ public sealed class ChainedSource : IStereoSource, IDisposable
             // Anything the song didn't deliver stays silent.
         }
         _pos = b;
+        Prefetch();
         return n;
+    }
+
+    /// <summary>Starts opening the next song in the background once playback is within PrefetchSec of it.</summary>
+    private void Prefetch()
+    {
+        if (PrefetchSec <= 0) return;
+        long ahead = (long)(PrefetchSec * SampleRate);
+        for (int i = 0; i < Timeline.Count; i++)
+        {
+            long start = Timeline.Starts[i];
+            if (start <= _pos || start - _pos > ahead) continue;
+            if (_active.ContainsKey(i) || _prefetch.ContainsKey(i)) continue;
+            var open = _open[i];
+            _prefetch[i] = Task.Run(open);
+        }
     }
 
     private IStereoSource Get(int i)
     {
         if (!_active.TryGetValue(i, out var src))
         {
-            src = _open[i]();
+            if (_prefetch.Remove(i, out var task)) src = task.GetAwaiter().GetResult(); // normally finished long ago
+            else src = _open[i]();
             _active[i] = src;
             _activePos[i] = 0;
         }
@@ -229,6 +253,11 @@ public sealed class ChainedSource : IStereoSource, IDisposable
         foreach (var s in _active.Values) (s as IDisposable)?.Dispose();
         _active.Clear();
         _activePos.Clear();
+        // Songs still opening in the background are closed as soon as they're ready.
+        foreach (var t in _prefetch.Values)
+            t.ContinueWith(done => { if (done.Status == TaskStatus.RanToCompletion) (done.Result as IDisposable)?.Dispose(); },
+                           TaskScheduler.Default);
+        _prefetch.Clear();
     }
 }
 

@@ -9,7 +9,12 @@
     <RootNamespace>MindStudio.App</RootNamespace>
     <AssemblyName>MindStudio</AssemblyName>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <ApplicationIcon>Foxwave.ico</ApplicationIcon>
   </PropertyGroup>
+
+  <ItemGroup>
+    <Content Include="Foxwave.ico" />
+  </ItemGroup>
 
   <ItemGroup>
     <!-- NAudio reads MP3/WAV/FLAC/M4A (via Windows Media Foundation), plays audio, and writes WAV/MP3. -->
