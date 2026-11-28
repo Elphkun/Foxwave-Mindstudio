@@ -6,7 +6,7 @@ namespace MindStudio.App;
 /// <summary>
 /// The timeline graph: beat rate (Hz, log scale) against time.
 /// Click empty space to add a point, drag a point to move it, double-click a point to type its Hz,
-/// right-click a point to delete it.
+/// right-click a point to delete it. Ctrl+Z / Ctrl+Y undo and redo these edits.
 /// </summary>
 internal sealed class BeatProgramEditor : Control
 {
@@ -34,7 +34,69 @@ internal sealed class BeatProgramEditor : Control
     public BeatProgram Program
     {
         get => _program;
-        set { _program = value; _program.Sort(); Invalidate(); }
+        set
+        {
+            _program = value;
+            _program.Sort();
+            // A new program from outside (preset, session, length change) starts a fresh history.
+            _undo.Clear();
+            _redo.Clear();
+            Invalidate();
+        }
+    }
+
+    // ───────────── undo / redo (one snapshot of all points per user action) ─────────────
+
+    private const int MaxHistory = 200;
+    private readonly List<List<(double TimeSec, double Hz)>> _undo = new(), _redo = new();
+    private List<(double TimeSec, double Hz)>? _dragUndo;
+    private bool _popupOpen;
+
+    public bool CanUndo => _undo.Count > 0;
+    public bool CanRedo => _redo.Count > 0;
+
+    /// <summary>True while a point is being dragged or its Hz popup is open; undo/redo waits until then.</summary>
+    public bool IsEditing => _dragging != null || _popupOpen;
+
+    private List<(double TimeSec, double Hz)> Snapshot() => _program.Nodes.Select(n => (n.TimeSec, n.Hz)).ToList();
+
+    private void PushUndo(List<(double TimeSec, double Hz)> before)
+    {
+        _undo.Add(before);
+        if (_undo.Count > MaxHistory) _undo.RemoveAt(0);
+        _redo.Clear();
+    }
+
+    public bool Undo()
+    {
+        if (IsEditing || _undo.Count == 0) return false;
+        _redo.Add(Snapshot());
+        var s = _undo[^1];
+        _undo.RemoveAt(_undo.Count - 1);
+        Restore(s);
+        return true;
+    }
+
+    public bool Redo()
+    {
+        if (IsEditing || _redo.Count == 0) return false;
+        _undo.Add(Snapshot());
+        var s = _redo[^1];
+        _redo.RemoveAt(_redo.Count - 1);
+        Restore(s);
+        return true;
+    }
+
+    /// <summary>Rebuilds the points in place, so the session (which shares this program) sees the change too.</summary>
+    private void Restore(List<(double TimeSec, double Hz)> s)
+    {
+        _program.Nodes.Clear();
+        _program.Nodes.AddRange(s.Select(p => new BeatNode(p.TimeSec, p.Hz)));
+        _program.Sort();
+        _hover = null;
+        _dragging = null;
+        Invalidate();
+        ProgramChanged?.Invoke(this, EventArgs.Empty);
     }
 
     public double LengthSec
@@ -182,6 +244,7 @@ internal sealed class BeatProgramEditor : Control
         {
             if (near != null && _program.Nodes.Count > 1)
             {
+                PushUndo(Snapshot());
                 _program.Nodes.Remove(near);
                 _hover = null;
                 Invalidate();
@@ -192,11 +255,15 @@ internal sealed class BeatProgramEditor : Control
         if (e.Button != MouseButtons.Left || !Plot.Contains(e.Location) && near == null) return;
         if (near == null)
         {
+            // Adding is one undo step, and the drag that follows this same press merges into it.
+            PushUndo(Snapshot());
+            _dragUndo = null;
             near = new BeatNode(TimeAt(e.X), HzAt(e.Y));
             _program.Nodes.Add(near);
             _program.Sort();
             ProgramChanged?.Invoke(this, EventArgs.Empty);
         }
+        else _dragUndo = Snapshot(); // pushed on mouse-up only if the point really moved
         _dragging = near;
         _dragStart = (near.TimeSec, near.Hz);
         Capture = true;
@@ -227,6 +294,8 @@ internal sealed class BeatProgramEditor : Control
             bool moved = _dragging.TimeSec != _dragStart.TimeSec || _dragging.Hz != _dragStart.Hz;
             _dragging = null;
             Capture = false;
+            if (moved && _dragUndo != null) PushUndo(_dragUndo);
+            _dragUndo = null;
             Invalidate();
             if (moved) ProgramChanged?.Invoke(this, EventArgs.Empty);
         }
@@ -296,8 +365,10 @@ internal sealed class BeatProgramEditor : Control
         };
         popup.Closed += (_, _) =>
         {
+            _popupOpen = false;
             if (!cancelled && TryReadHz(num, out double hz) && Math.Abs(hz - node.Hz) > 1e-9)
             {
+                PushUndo(Snapshot());
                 node.Hz = hz;
                 Invalidate();
                 ProgramChanged?.Invoke(this, EventArgs.Empty);
@@ -306,6 +377,7 @@ internal sealed class BeatProgramEditor : Control
         };
 
         var at = new Point((int)XOf(node.TimeSec) + 10, (int)YOf(node.Hz) + 10);
+        _popupOpen = true;
         popup.Show(this, at);
         num.Focus();
         num.Select(0, num.Text.Length);

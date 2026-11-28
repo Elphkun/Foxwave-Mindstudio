@@ -124,7 +124,7 @@ internal sealed class MainForm : Form
         var hint = new Label
         {
             Dock = DockStyle.Bottom, AutoSize = true, ForeColor = SystemColors.GrayText, Padding = new Padding(0, 4, 0, 0),
-            Text = "Click to add a point · drag to move · double-click to type Hz · right-click to delete. The beat glides in a straight line between points.",
+            Text = "Click to add a point · drag to move · double-click to type Hz · right-click to delete · Ctrl+Z / Ctrl+Y undo, redo. The beat glides in a straight line between points.",
         };
         var programBox = new GroupBox { Text = "Beat program (how fast the entrainment pulses over time)", Dock = DockStyle.Fill, Padding = new Padding(8) };
         programBox.Controls.Add(_editor);
@@ -228,6 +228,30 @@ internal sealed class MainForm : Form
     }
 
     // ───────────────────────────── events ─────────────────────────────
+
+    /// <summary>Ctrl+Z undoes and Ctrl+Y / Ctrl+Shift+Z redoes beat-program edits, wherever focus is,
+    /// except in text and number boxes, which keep their own undo.</summary>
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        bool undo = keyData == (Keys.Control | Keys.Z);
+        bool redo = keyData == (Keys.Control | Keys.Y) || keyData == (Keys.Control | Keys.Shift | Keys.Z);
+        if ((undo || redo) && !FocusIsTextEntry() && !_editor.IsEditing)
+        {
+            if (undo) _editor.Undo(); else _editor.Redo();
+            return true;
+        }
+        return base.ProcessCmdKey(ref msg, keyData);
+    }
+
+    private bool FocusIsTextEntry()
+    {
+        Control? c = ActiveControl;
+        while (c is ContainerControl cc && cc.ActiveControl != null) c = cc.ActiveControl;
+        for (; c != null; c = c.Parent)
+            if (c is TextBoxBase || c is UpDownBase || c is ComboBox { DropDownStyle: not ComboBoxStyle.DropDownList })
+                return true;
+        return false;
+    }
 
     private void WireEvents()
     {
