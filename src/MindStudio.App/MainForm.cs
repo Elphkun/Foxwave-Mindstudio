@@ -84,6 +84,7 @@ internal sealed class MainForm : Form
         MinimumSize = new Size(980, 620);
         StartPosition = FormStartPosition.CenterScreen;
         Font = new Font("Segoe UI", 9f);
+        Icon = LoadAppIcon() ?? Icon;
 
         BuildLayout();
         WireEvents();
@@ -263,7 +264,7 @@ internal sealed class MainForm : Form
         var hint = new Label
         {
             Dock = DockStyle.Bottom, AutoSize = true, ForeColor = SystemColors.GrayText, Padding = new Padding(0, 4, 0, 0),
-            Text = "Click to add a point · drag to move · double-click to type Hz · right-click to delete · Ctrl+Z / Ctrl+Y undo, redo · click the time axis to jump there · Space plays/pauses.",
+            Text = "Click to add a point · drag to move · double-click to type Hz and time · right-click to delete · Ctrl+Z / Ctrl+Y undo, redo · wheel zooms, Shift+wheel scrolls, Home shows all · click the time axis to jump there · Space plays/pauses.",
         };
         var programBox = new GroupBox { Text = "Beat program (how fast the entrainment pulses over time)", Dock = DockStyle.Fill, Padding = new Padding(8) };
         programBox.Controls.Add(_editor);
@@ -954,11 +955,44 @@ internal sealed class MainForm : Form
         }
     }
 
+    /// <summary>
+    /// A file name for exports and saves: "first song (+ N more) - preset". The preset part used to be the first word
+    /// of the preset's name, which for the "MWS: …" presets was "mws:", hence a colon in the name; now the whole
+    /// name is used (without the "MWS: " prefix), and the result is made safe for Windows.
+    /// </summary>
     private string SuggestedName()
     {
-        string baseName = _songs.Count > 0 ? _songs[0].Title + (_songs.Count > 1 ? $" + {_songs.Count - 1} more" : "") : "tones";
-        string preset = _preset.SelectedItem is Preset p ? p.Name.Split(' ')[0].ToLowerInvariant() : "custom";
-        return $"{baseName} - {preset}";
+        string baseName = _songs.Count > 0 ? _songs[0].Title + (_songs.Count > 1 ? $" + {_songs.Count - 1} more" : "") : "Tones";
+        string preset = _preset.SelectedItem is Preset p
+            ? (p.Name.StartsWith("MWS: ", StringComparison.Ordinal) ? p.Name[5..] : p.Name)
+            : "Custom";
+        return SafeFileName($"{baseName} - {preset}");
+    }
+
+    /// <summary>
+    /// Makes text usable as a Windows file name: characters Windows doesn't allow (\ / : * ? " &lt; &gt; | and control
+    /// characters) become "-", runs of spaces collapse, trailing dots and spaces go, and it's kept to 100 characters.
+    /// </summary>
+    internal static string SafeFileName(string name)
+    {
+        var bad = new HashSet<char>(Path.GetInvalidFileNameChars()) { ':' };
+        var sb = new System.Text.StringBuilder(name.Length);
+        foreach (char c in name) sb.Append(bad.Contains(c) || char.IsControl(c) ? '-' : c);
+        string s = System.Text.RegularExpressions.Regex.Replace(sb.ToString(), @"\s+", " ").Trim();
+        if (s.Length > 100) s = s[..100];
+        s = s.TrimEnd('.', ' ', '-').TrimStart(' ');
+        return s.Length == 0 ? "Mind Studio export" : s;
+    }
+
+    /// <summary>The window icon, from the copy of Foxwave.ico embedded in the program (all its sizes).</summary>
+    private static Icon? LoadAppIcon()
+    {
+        try
+        {
+            using var stream = typeof(MainForm).Assembly.GetManifestResourceStream("Foxwave.ico");
+            return stream != null ? new Icon(stream) : null;
+        }
+        catch (Exception) { return null; } // a missing or bad icon is no reason not to start
     }
 
     // ───────────────────────────── render, play, export ─────────────────────────────

@@ -13,7 +13,8 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <Content Include="Foxwave.ico" />
+    <!-- ApplicationIcon above is the .exe's icon in Explorer and the taskbar; the embedded copy is the window's own icon. -->
+    <EmbeddedResource Include="Foxwave.ico" LogicalName="Foxwave.ico" />
   </ItemGroup>
 
   <ItemGroup>
