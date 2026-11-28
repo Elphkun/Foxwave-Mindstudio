@@ -13,12 +13,15 @@ internal sealed class MainForm : Form
     private PlaylistTimeline? _timeline;        // where each song sits on the joined timeline, or null for tones only
     private bool _probing;
     private CancellationTokenSource? _exportCts;
+    private bool _closing;                      // the window is closing: background work must not touch the UI
+    private bool _closeWhenExportEnds;          // closing was postponed until a running export has cancelled cleanly
     private bool _loadingUi;
 
     // Playback
     private WaveOutEvent? _output;
     private StreamPlayer? _player;
     private IDisposable? _playerSource;    // the file decoder feeding playback
+    private EventHandler<StoppedEventArgs>? _onPlaybackStopped;
 
     // Controls
     private readonly ListView _songList = new()
@@ -359,7 +362,22 @@ internal sealed class MainForm : Form
         _exportMp3.Click += async (_, _) => await ExportAsync(mp3: true);
 
         _uiTimer.Tick += (_, _) => UpdatePlaybackUi();
-        FormClosing += (_, _) => { _exportCts?.Cancel(); StopPlayback(); };
+        FormClosing += (_, e) =>
+        {
+            _closing = true;
+            if (_exportCts != null)
+            {
+                // Let the export stop and delete its half-written file, then close.
+                e.Cancel = true;
+                _closeWhenExportEnds = true;
+                _exportCts.Cancel();
+                SetStatus("Cancelling the export before closing…");
+                return;
+            }
+            StopPlayback(); // unhooks, stops and disposes the audio output and the decoders before the window goes
+            _uiTimer.Stop();
+        };
+        FormClosed += (_, _) => _uiTimer.Dispose();
     }
 
     /// <summary>While playing, hand the new settings and beat program to the stream: they're heard within a block.</summary>
@@ -446,6 +464,7 @@ internal sealed class MainForm : Form
         var entries = paths.Where(File.Exists).Select(p => new PlaylistEntry { Path = Path.GetFullPath(p) }).ToList();
         if (entries.Count == 0) return;
         var (songs, problems) = await ProbeAsync(entries);
+        if (_closing || IsDisposed) return;
         if (songs.Count > 0)
         {
             _songs.AddRange(songs);
@@ -466,6 +485,7 @@ internal sealed class MainForm : Form
         {
             for (int i = 0; i < entries.Count; i++)
             {
+                if (_closing) break;
                 var e = entries[i];
                 SetStatus($"Reading {i + 1} of {entries.Count}: {Path.GetFileName(e.Path)}…");
                 _progress.Value = (int)(100.0 * i / entries.Count);
@@ -484,7 +504,7 @@ internal sealed class MainForm : Form
         finally
         {
             _probing = false;
-            SetBusy(false);
+            if (!_closing && !IsDisposed) SetBusy(false);
         }
         return (songs, problems);
     }
@@ -613,6 +633,7 @@ internal sealed class MainForm : Form
         }
 
         var (songs, problems) = await ProbeAsync(loaded.Playlist.Entries);
+        if (_closing || IsDisposed) return;
         _session = loaded;
         _songs.Clear();
         _songs.AddRange(songs);
@@ -718,7 +739,15 @@ internal sealed class MainForm : Form
             _playerSource = source as IDisposable;
             _output = new WaveOutEvent { DesiredLatency = 200 };
             var output = _output;
-            output.PlaybackStopped += (_, _) => BeginInvoke(() => { if (_output == output) StopPlayback(); });
+            // Raised on NAudio's side when the music ends (or the device fails). StopPlayback unhooks this before it
+            // stops the output itself, and the guards cover a window that is already closing.
+            _onPlaybackStopped = (_, _) =>
+            {
+                if (_output != output || _closing || IsDisposed || Disposing || !IsHandleCreated) return;
+                try { BeginInvoke(() => { if (_output == output && !_closing) StopPlayback(); }); }
+                catch (InvalidOperationException) { } // the window closed in the meantime (also covers ObjectDisposedException)
+            };
+            output.PlaybackStopped += _onPlaybackStopped;
             output.Init(_player);
             if (startSec > 0) _player.Seek((long)(startSec * _player.WaveFormat.SampleRate));
             output.Play();
@@ -743,6 +772,8 @@ internal sealed class MainForm : Form
         {
             var o = _output;
             _output = null;
+            if (_onPlaybackStopped != null) o.PlaybackStopped -= _onPlaybackStopped;
+            _onPlaybackStopped = null;
             o.Stop();
             o.Dispose();
         }
@@ -789,7 +820,7 @@ internal sealed class MainForm : Form
         string label = button.Text;
         var openSource = SourceFactory();
         var cts = _exportCts = new CancellationTokenSource();
-        var progress = new Progress<double>(v => _progress.Value = (int)Math.Round(Math.Clamp(v, 0, 1) * 100));
+        var progress = new Progress<double>(v => { if (!IsDisposed) _progress.Value = (int)Math.Round(Math.Clamp(v, 0, 1) * 100); });
 
         button.Text = "Cancel export";
         other.Enabled = false;
@@ -802,6 +833,7 @@ internal sealed class MainForm : Form
                 try { return AudioIO.Export(source, program, settings, path, mp3, progress, cts.Token); }
                 finally { (source as IDisposable)?.Dispose(); }
             });
+            if (_closing || IsDisposed) return;
             if (result.Cancelled) SetStatus("Export cancelled.");
             else
             {
@@ -811,19 +843,24 @@ internal sealed class MainForm : Form
                     : $"Exported {Path.GetFileName(path)}.");
             }
         }
-        catch (Exception ex)
+        catch (Exception ex) when (!_closing && !IsDisposed)
         {
             ShowError(mp3
                 ? $"MP3 export failed. Windows' MP3 encoder needs 44.1 or 48 kHz audio; WAV export always works.\n\n{ex.Message}"
                 : $"Export failed.\n\n{ex.Message}");
         }
+        catch (Exception) { } // closing anyway
         finally
         {
             _exportCts = null;
             cts.Dispose();
-            button.Text = label;
-            other.Enabled = true;
-            _progress.Value = 0;
+            if (!IsDisposed)
+            {
+                button.Text = label;
+                other.Enabled = true;
+                _progress.Value = 0;
+                if (_closeWhenExportEnds) BeginInvoke(Close); // the export has stopped: finish closing
+            }
         }
     }
 

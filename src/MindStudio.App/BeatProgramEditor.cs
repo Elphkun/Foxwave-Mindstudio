@@ -433,7 +433,9 @@ internal sealed class BeatProgramEditor : Control
                 Invalidate();
                 ProgramChanged?.Invoke(this, EventArgs.Empty);
             }
-            BeginInvoke(popup.Dispose);
+            // Dispose after the close finishes; if the window is already going away, just dispose now.
+            if (IsHandleCreated && !IsDisposed && !Disposing) BeginInvoke(popup.Dispose);
+            else popup.Dispose();
         };
 
         var at = new Point((int)XOf(node.TimeSec) + 10, (int)YOf(node.Hz) + 10);
