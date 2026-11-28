@@ -1,0 +1,46 @@
+# Mind Studio
+
+A modern take on Brain Sound Studio. It entrains music you choose by pulsing it at a brainwave rate that changes over time. You can also add binaural, monaural or isochronic tones that follow the same beat program. Then you export the result as WAV or MP3.
+
+## Run it in Visual Studio Community
+
+1. In the Visual Studio Installer, make sure the **.NET desktop development** workload is installed.
+2. Open `MindStudio.sln`.
+3. Press **F5**. NuGet downloads NAudio automatically on the first build.
+
+You need Windows 10 or 11, because the app uses Windows' own codecs to read MP3/M4A and write MP3.
+
+## Using it
+
+1. **Open music…** loads an MP3, WAV, FLAC or M4A file. You can also skip this and use **Tones only** with a length in minutes.
+2. Pick a **preset**, or shape the **beat program** yourself. Click to add a point, drag to move it, and right-click to delete it. The beat rate glides between points. The coloured bands show delta, theta, alpha, SMR, beta and gamma.
+3. Choose how the music gets entrained:
+   - **Volume pulse:** loudness dips once per beat. This is the strongest method.
+   - **Brightness pulse:** a filter opens and closes once per beat. It's gentler.
+   - **Only pulse one frequency band** (on by default): the volume and left-right pulses touch only 200–700 Hz of the music and leave the rest untouched. Mind WorkStation did the same with its "frequency band selector", and it sounds far subtler than pulsing the whole mix. Raise the top of the band if a track has little bass.
+   - **Left-right pulse:** the ears alternate. Use headphones for this one.
+   - **Pitch panning:** the pitch rises slightly in one ear while it falls in the other, swapping on every beat. It makes a binaural-style beat out of the music itself. Use headphones, and keep strength around 50% for music, since higher settings start to warble.
+   - **Strength** sets how deep the pulse goes. **Smooth ↔ sharp** sets its shape, from a soft wave to a crisp on/off.
+4. You can switch on one or two **tone layers**. **Pitch** is the tone you hear, and the beat program sets the pulse. Binaural needs headphones.
+5. **Render & play** lets you listen. Changes made while it plays re-render after a moment, and playback keeps its position. Tick **Hear original** to compare with the untouched music.
+6. **Export WAV…** or **Export MP3…** saves the result. MP3 export uses 320 kbps constant bit rate.
+7. **Open session…** also opens Mind WorkStation `.mws` files, such as the ones in MWS's "Default Sessions" folder. It brings in the beat program, the tones, the band limit and the pulse strengths. MWS sessions don't include their sound beds, so open your own music for them. Any music you already have open stays loaded, and the program is stretched to fit it. A short note lists anything that couldn't be carried over, such as light tracks or a different program in each ear.
+8. If the folder `_private\Default Sessions` (git-ignored) holds .mws sessions, their beat programs also show up in the preset list, named "MWS: …". To use another folder, set the environment variable `MINDSTUDIO_MWS_DIR`.
+9. **Save session…** writes a `.mindsession` file. It's readable JSON holding every setting and the path to your music.
+
+## How the code is laid out
+
+| Project | What it holds |
+| --- | --- |
+| `MindStudio.Engine` | The audio math only: beat program, presets, renderer, session file. It has no Windows dependencies. |
+| `MindStudio.App` | The WinForms window, the beat-program graph, file loading, playback and export (NAudio). |
+
+The core is `Renderer.Render` in `src/MindStudio.Engine/Renderer.cs`. A single phase counter advances by `beatHz / sampleRate` on every sample. That keeps the pulses smooth while the beat rate glides, and every effect and tone reads the same counter.
+
+## Starting values
+
+- With the band limit on, a volume pulse at 60–80% is clear but still sounds natural. With the band limit off, 30–50% is plenty.
+- Tones work well at -28 to -36 dB under music, with a pitch of 150–300 Hz.
+- A 30-second ease-in avoids a sudden start.
+
+These effects are for relaxation and experimentation. Research on brainwave entrainment is mixed, and none of this is medical advice. Avoid sharp pulsing, especially with flashing visuals, if you have a seizure disorder.

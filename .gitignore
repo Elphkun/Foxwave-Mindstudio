@@ -1,0 +1,15 @@
+# Third-party reference material (Mind WorkStation sessions/manual): never commit
+_private/
+*.mws
+*.chm
+# Old update backups
+backup-*/
+# Build output / IDE
+bin/
+obj/
+.vs/
+*.user
+*.suo
+# Exports
+*.wav
+*.mp3
