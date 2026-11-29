@@ -1,6 +1,4 @@
-# Mind Studio
-
-> **Working name.** "Mind Studio" is a placeholder; the app will get its own name before a 1.0 release.
+# Foxwave Mind Studio
 
 Mind Studio is a free Windows app for **brainwave entrainment in music**. You pick your own songs (or an internet radio stream), draw a *beat program* that says how fast a gentle pulse should run over time, and Mind Studio weaves that pulse into the music as it plays. You can also add binaural, monaural or isochronic tones underneath. Listen live, or export the finished session as a WAV or MP3 file.
 
