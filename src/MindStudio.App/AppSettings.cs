@@ -17,6 +17,15 @@ internal sealed class AppSettings
     public string? SessionFolder { get; set; }
     public string? ExportFolder { get; set; }
 
+    /// <summary>A stream's private listen key, encrypted for this Windows account (DPAPI, base64). Never the plain key.</summary>
+    public string? ListenKeyProtected { get; set; }
+
+    /// <summary>Seconds of a live stream to buffer before it plays.</summary>
+    public double LiveBufferSec { get; set; } = MindStudio.Engine.LiveSource.DefaultStartSec;
+
+    /// <summary>Stations played before, newest first. Links have the key taken out ({key}).</summary>
+    public List<RecentStation> RecentStations { get; set; } = new();
+
     /// <summary>What a live stream does when its program runs out (a <see cref="LiveEndAction"/> name).</summary>
     public string? LiveEndAction { get; set; }
 
@@ -46,4 +55,12 @@ internal sealed class AppSettings
 
     /// <summary>A folder for a file dialog, if it still exists.</summary>
     public static string? Existing(string? folder) => !string.IsNullOrEmpty(folder) && Directory.Exists(folder) ? folder : null;
+}
+
+/// <summary>A station played before: its name and its link with the key taken out.</summary>
+internal sealed class RecentStation
+{
+    public string Name { get; set; } = "";
+    public string Link { get; set; } = "";
+    public override string ToString() => Name;
 }

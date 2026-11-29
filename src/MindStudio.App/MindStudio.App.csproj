@@ -20,6 +20,8 @@
   <ItemGroup>
     <!-- NAudio reads MP3/WAV/FLAC/M4A (via Windows Media Foundation), plays audio, and writes WAV/MP3. -->
     <PackageReference Include="NAudio" Version="2.2.1" />
+    <!-- Windows' per-user encryption (DPAPI), for keeping a stream's listen key in settings.json. -->
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="8.0.0" />
   </ItemGroup>
 
   <ItemGroup>

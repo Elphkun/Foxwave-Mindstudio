@@ -44,6 +44,33 @@ public static class StreamLinks
         return m.Success && m.Groups[1].Value.Length > 0 ? m.Groups[1].Value : null;
     }
 
+    /// <summary>Stands in for the private key in a link that's saved or shown.</summary>
+    public const string KeyPlaceholder = "{key}";
+
+    /// <summary>
+    /// Splits a private key off a link: <c>...?listen_key=abc</c> becomes <c>...?listen_key={key}</c> and
+    /// <c>...?abc</c> (DI.FM's direct links) becomes <c>...?{key}</c>. Returns a null key when there is none.
+    /// </summary>
+    public static (string Link, string? Key) SplitKey(string link)
+    {
+        var m = Regex.Match(link, @"([?&](?:listen_key|key|token|apikey|api_key)=)([^&\s]+)", RegexOptions.IgnoreCase);
+        if (m.Success && m.Groups[2].Value != KeyPlaceholder)
+        {
+            string key = Uri.UnescapeDataString(m.Groups[2].Value);
+            return (link[..m.Groups[2].Index] + KeyPlaceholder + link[(m.Groups[2].Index + m.Groups[2].Length)..], key);
+        }
+        var bare = Regex.Match(link, @"^(https?://[^\s?]+\?)([A-Za-z0-9]{8,})$", RegexOptions.IgnoreCase);
+        if (bare.Success) return (bare.Groups[1].Value + KeyPlaceholder, bare.Groups[2].Value);
+        return (link, null);
+    }
+
+    /// <summary>Whether a link needs a saved key put back in before use.</summary>
+    public static bool NeedsKey(string link) => link.Contains(KeyPlaceholder, StringComparison.Ordinal);
+
+    /// <summary>Puts the key back into a link from <see cref="SplitKey"/>.</summary>
+    public static string InsertKey(string link, string key) =>
+        link.Replace(KeyPlaceholder, Uri.EscapeDataString(key), StringComparison.Ordinal);
+
     public static bool IsWebLink(string s) =>
         Uri.TryCreate(s, UriKind.Absolute, out var u) && (u.Scheme == Uri.UriSchemeHttp || u.Scheme == Uri.UriSchemeHttps);
 
@@ -200,10 +227,16 @@ public sealed class IcyStream : Stream
 /// It waits for <see cref="StartSec"/> of audio before the first sound, and <see cref="ResumeSec"/> after a dropout.
 /// The buffer holds at most <see cref="CapacitySec"/>; if a server sends faster than the sound card plays, the
 /// oldest audio is dropped.
+///
+/// Drift: the station's clock and the sound card's never run at exactly the same speed, so over hours the buffer
+/// slowly fills up or drains. When it has stayed (on a slow average) more than <see cref="DriftHighSec"/> above
+/// the start level, 20 ms is skipped; when it sinks below <see cref="DriftLowSec"/>, 20 ms is played twice. Either
+/// way the jump is crossfaded over 20 ms, and it happens at most every <see cref="CorrectionGapSec"/> seconds.
 /// </summary>
 public sealed class LiveSource : IStereoSource
 {
-    public const double StartSec = 3.0, ResumeSec = 1.0, CapacitySec = 15.0, FadeSec = 0.02;
+    public const double DefaultStartSec = 3.0, ResumeSec = 1.0, CapacitySec = 15.0, FadeSec = 0.02;
+    public const double DriftHighSec = 2.0, DriftLowSec = 0.5, CorrectionGapSec = 5.0, AverageSec = 5.0;
 
     private readonly object _gate = new();
     private readonly float[] _l, _r;
@@ -214,18 +247,28 @@ public sealed class LiveSource : IStereoSource
     private long _pos;
     private int _generation;
 
-    public LiveSource(int sampleRate)
+    // Drift correction.
+    private double _avg = -1;       // slow average of the buffered frames (-1 = not started)
+    private long _sinceCorrection;  // frames played since the last skip or repeat
+    private int _xfLeft;            // crossfade frames still to go
+    private long _xfOffset;         // where the crossfade jumps to: +frames skips ahead, -frames repeats
+
+    public LiveSource(int sampleRate, double startSec = DefaultStartSec)
     {
         SampleRate = sampleRate;
+        StartSec = Math.Clamp(startSec, 0.5, CapacitySec - DriftHighSec - 1);
         _cap = (int)(CapacitySec * sampleRate);
         _l = new float[_cap];
         _r = new float[_cap];
         _fadeFrames = Math.Max(1, (int)(FadeSec * sampleRate));
         _startFrames = (int)(StartSec * sampleRate);
-        _resumeFrames = (int)(ResumeSec * sampleRate);
+        _resumeFrames = (int)(Math.Min(ResumeSec, StartSec) * sampleRate);
     }
 
     public int SampleRate { get; }
+
+    /// <summary>Seconds buffered before the first sound (and the level drift correction aims to stay near).</summary>
+    public double StartSec { get; }
 
     /// <summary>Endless: the engine never reaches an end, and its end-of-music fade never starts.</summary>
     public long LengthFrames => long.MaxValue / 4;
@@ -241,6 +284,10 @@ public sealed class LiveSource : IStereoSource
 
     /// <summary>Frames thrown away because the buffer was full.</summary>
     public long DroppedFrames { get; private set; }
+
+    /// <summary>Drift corrections made: 20 ms skipped (buffer too full) or played twice (too empty).</summary>
+    public int Skips { get; private set; }
+    public int Repeats { get; private set; }
 
     /// <summary>Whether real audio (not waiting silence) is coming out.</summary>
     public bool IsPlayingAudio { get { lock (_gate) return _playing; } }
@@ -258,6 +305,9 @@ public sealed class LiveSource : IStereoSource
             _playing = false;
             _everPlayed = false;
             _gain = 0;
+            _avg = -1;
+            _xfLeft = 0;
+            _sinceCorrection = 0;
             _generation++;
         }
     }
@@ -272,7 +322,12 @@ public sealed class LiveSource : IStereoSource
             int skip = 0;
             if (count > _cap) { skip = count - _cap; DroppedFrames += skip; count = _cap; }
             long overflow = _written - _read + count - _cap;
-            if (overflow > 0) { _read += overflow; DroppedFrames += overflow; }
+            if (overflow > 0)
+            {
+                _read += overflow;
+                DroppedFrames += overflow;
+                _xfLeft = 0; // a crossfade in progress may point at audio that's just been overwritten
+            }
             for (int i = 0; i < count; i++)
             {
                 int at = (int)((_written + i) % _cap);
@@ -287,6 +342,7 @@ public sealed class LiveSource : IStereoSource
     {
         lock (_gate)
         {
+            if (_playing) ConsiderDrift(count);
             for (int i = 0; i < count; i++)
             {
                 long avail = _written - _read;
@@ -297,13 +353,25 @@ public sealed class LiveSource : IStereoSource
                 }
                 if (_playing && avail > 0)
                 {
+                    // During a skip the audio ahead is used up faster, so count from where the skip lands.
+                    long ahead = _xfLeft > 0 && _xfOffset > 0 ? avail - _xfOffset : avail;
+                    if (ahead <= 0) { _xfLeft = 0; ahead = avail; }
                     // Fade in after a start or dropout; fade out over the last 20 ms before the buffer runs dry.
-                    _gain = Math.Min(Math.Min(1.0, _gain + 1.0 / _fadeFrames), (double)(avail - 1) / _fadeFrames);
+                    _gain = Math.Min(Math.Min(1.0, _gain + 1.0 / _fadeFrames), (double)(ahead - 1) / _fadeFrames);
                     int at = (int)(_read % _cap);
-                    left[i] = (float)(_l[at] * _gain);
-                    right[i] = (float)(_r[at] * _gain);
+                    double vl = _l[at], vr = _r[at];
+                    if (_xfLeft > 0)
+                    {
+                        int to = (int)(((_read + _xfOffset) % _cap + _cap) % _cap);
+                        double w = 1.0 - (double)_xfLeft / _fadeFrames;
+                        vl += (_l[to] - vl) * w;
+                        vr += (_r[to] - vr) * w;
+                    }
+                    left[i] = (float)(vl * _gain);
+                    right[i] = (float)(vr * _gain);
                     _read++;
-                    if (avail == 1) { _playing = false; _gain = 0; Dropouts++; }
+                    if (_xfLeft > 0 && --_xfLeft == 0) _read = Math.Min(_written, _read + _xfOffset); // carry on from where the crossfade went
+                    if (_written - _read <= 0) { _playing = false; _gain = 0; _xfLeft = 0; Dropouts++; }
                 }
                 else
                 {
@@ -311,8 +379,108 @@ public sealed class LiveSource : IStereoSource
                     right[i] = 0f;
                 }
             }
+            _sinceCorrection += count;
         }
         Interlocked.Add(ref _pos, count);
         return count;
+    }
+
+    /// <summary>Keeps a slow average of how full the buffer is, and starts a skip or repeat when it strays.</summary>
+    private void ConsiderDrift(int count)
+    {
+        long avail = _written - _read;
+        double a = 1.0 - Math.Exp(-count / (AverageSec * SampleRate));
+        _avg = _avg < 0 ? avail : _avg + a * (avail - _avg);
+        if (_xfLeft > 0 || _sinceCorrection < CorrectionGapSec * SampleRate) return;
+
+        long jump = _fadeFrames; // 20 ms
+        if (_avg > (StartSec + DriftHighSec) * SampleRate && avail > 2 * jump + _fadeFrames)
+        {
+            _xfOffset = jump;
+            _xfLeft = _fadeFrames;
+            _sinceCorrection = 0;
+            Skips++;
+        }
+        else if (_avg < DriftLowSec * SampleRate && avail > 2 * _fadeFrames && _read - jump >= _written - _cap)
+        {
+            _xfOffset = -jump;
+            _xfLeft = _fadeFrames;
+            _sinceCorrection = 0;
+            Repeats++;
+        }
+    }
+}
+
+/// <summary>What an AAC frame's ADTS header says: the sample rate, channels and the frame's length in bytes.</summary>
+public readonly record struct AdtsHeader(int SampleRate, int Channels, int FrameLength, int Profile);
+
+/// <summary>
+/// Reads AAC audio frames (ADTS, the form internet radio sends AAC in) one at a time from a stream, finding the
+/// start of a frame even when joining mid-frame. Reads only what each frame needs, so audio flows as it arrives.
+/// </summary>
+public sealed class AdtsReader
+{
+    private static readonly int[] Rates = { 96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350 };
+    private const int MaxSearchBytes = 1 << 20;
+
+    private readonly Stream _s;
+    private readonly byte[] _buf = new byte[16384];
+    private int _start, _end;
+
+    public AdtsReader(Stream s) { _s = s; }
+
+    /// <summary>Reads a 7-byte ADTS header, if <paramref name="h"/> starts with a valid one.</summary>
+    public static bool TryParse(ReadOnlySpan<byte> h, out AdtsHeader header)
+    {
+        header = default;
+        if (h.Length < 7) return false;
+        if (h[0] != 0xFF || (h[1] & 0xF6) != 0xF0) return false; // 12-bit sync word, layer 00
+        int profile = (h[2] >> 6) & 3;
+        int rateIndex = (h[2] >> 2) & 0xF;
+        if (rateIndex >= Rates.Length) return false;
+        int channels = ((h[2] & 1) << 2) | (h[3] >> 6);
+        int length = ((h[3] & 3) << 11) | (h[4] << 3) | (h[5] >> 5);
+        int headerLength = (h[1] & 1) == 1 ? 7 : 9; // 9 when a checksum follows
+        if (length <= headerLength) return false;
+        header = new AdtsHeader(Rates[rateIndex], channels, length, profile);
+        return true;
+    }
+
+    /// <summary>The next whole frame (header included), or null at the end of the stream.</summary>
+    public byte[]? ReadFrame(out AdtsHeader header)
+    {
+        int skipped = 0;
+        while (true)
+        {
+            if (!Fill(7)) { header = default; return null; }
+            if (TryParse(_buf.AsSpan(_start, 7), out header))
+            {
+                if (!Fill(header.FrameLength)) return null;
+                var frame = _buf.AsSpan(_start, header.FrameLength).ToArray();
+                _start += header.FrameLength;
+                return frame;
+            }
+            _start++;
+            if (++skipped > MaxSearchBytes) throw new InvalidDataException("No AAC audio found in the stream.");
+        }
+    }
+
+    /// <summary>Makes sure at least <paramref name="need"/> bytes are buffered, reading no more than that.</summary>
+    private bool Fill(int need)
+    {
+        if (_end - _start >= need) return true;
+        if (_start > 0)
+        {
+            Buffer.BlockCopy(_buf, _start, _buf, 0, _end - _start);
+            _end -= _start;
+            _start = 0;
+        }
+        while (_end < need)
+        {
+            int n = _s.Read(_buf, _end, need - _end);
+            if (n <= 0) return false;
+            _end += n;
+        }
+        return true;
     }
 }

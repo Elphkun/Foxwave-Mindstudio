@@ -85,7 +85,10 @@ internal sealed class MainForm : Form
     private readonly Label _status = new() { AutoSize = false, AutoEllipsis = true, UseMnemonic = false, Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft };
     private readonly ToolTip _statusTip = new();
     private readonly CheckBox _liveOn = new() { Text = "Live stream:", AutoSize = true, Padding = new Padding(0, 5, 0, 0) };
-    private readonly TextBox _liveLink = new() { Width = 380, PlaceholderText = "Paste a .pls or stream link (Shoutcast / Icecast MP3, e.g. DI.FM)" };
+    private readonly ComboBox _liveLink = new() { Width = 380, DropDownStyle = ComboBoxStyle.DropDown, DropDownWidth = 420 };
+    private readonly Button _streamSettings = new() { Text = "Stream settings…", AutoSize = true, Visible = false };
+    private readonly Label _liveLight = new() { AutoSize = true, Dock = DockStyle.Left, Visible = false, TextAlign = ContentAlignment.MiddleLeft, Padding = new Padding(0, 4, 8, 0) };
+    private bool _settingLink;                 // the link box is being set from code, not typed
     private readonly ComboBox _liveEnd = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 210, Visible = false, Margin = new Padding(6, 3, 3, 3) };
     private readonly Button _endNow = new() { Text = "End now", AutoSize = true, Enabled = false, Visible = false };
     private readonly Label _lengthLabel = new() { Text = "Length without music (min):", AutoSize = true, Padding = new Padding(0, 7, 0, 0) };
@@ -194,7 +197,9 @@ internal sealed class MainForm : Form
     {
         if (!ConfirmDiscardChanges("starting a new one")) return;
         StopPlayback();
-        _session = new Session();
+        ReadUiIntoSession();
+        var keepLive = _session.Live; // a new session stays on the same live station, if one was set
+        _session = new Session { Live = keepLive };
         _songs.Clear();
         _timeline = null;
         ApplySessionToUi();
@@ -244,7 +249,7 @@ internal sealed class MainForm : Form
         {
             _lengthLabel, _lengthMin, _liveEnd,
             new Label { Width = 24 }, newSession, openSession, saveSession,
-            new Label { Width = 24 }, _liveOn, _liveLink,
+            new Label { Width = 24 }, _liveOn, _liveLink, _streamSettings,
         });
 
         // Left, top: the playlist.
@@ -379,6 +384,12 @@ internal sealed class MainForm : Form
         // The status gets a row of its own, so long messages (station, song, program state) aren't cut off.
         var statusRow = new Panel { Dock = DockStyle.Bottom, Height = LogicalToDeviceUnits(26), Padding = new Padding(12, 0, 12, 6) };
         statusRow.Controls.Add(_status);
+        statusRow.Controls.Add(_liveLight); // docked left of the status text
+        _liveLight.Font = new Font(Font, FontStyle.Bold);
+        // A grey hint inside the empty link box (Windows' "cue banner").
+        _liveLink.HandleCreated += (_, _) => SendMessage(_liveLink.Handle, 0x1703 /* CB_SETCUEBANNER */, IntPtr.Zero,
+            "Paste a .pls or stream link (Shoutcast / Icecast MP3, e.g. DI.FM)");
+        RefreshRecentStations();
 
         Controls.Add(middle);
         Controls.Add(bottom);
@@ -536,11 +547,13 @@ internal sealed class MainForm : Form
         _liveEnd.SelectedIndexChanged += (_, _) =>
         {
             _prefs.LiveEndAction = SelectedLiveEnd.ToString();
+            if (!_loadingUi) MarkDirty();
             // Already ended, and now asked for a stronger ending (hold < fade out < stop): do it now.
             if (_playingLive && _liveEnded && SelectedLiveEnd > _liveEndApplied)
                 ApplyLiveEnd(SelectedLiveEnd, LivePositionSec());
         };
-        _liveLink.TextChanged += (_, _) => { if (_liveLink.Text.Trim().Length > 0 && !_liveOn.Checked) _liveOn.Checked = true; };
+        _liveLink.TextChanged += (_, _) => OnLiveLinkChanged();
+        _streamSettings.Click += (_, _) => OpenStreamSettings();
         _stop.Click += (_, _) => { StopPlayback(); SetCue(0); };
         _bypass.CheckedChanged += (_, _) => { if (_player != null) _player.Bypass = _bypass.Checked; };
         _seek.Scroll += (_, _) => RequestSeek(_seek.Value / 10.0); // the bar counts tenths of a second
@@ -616,6 +629,14 @@ internal sealed class MainForm : Form
             _easeOut.Value = (decimal)Math.Clamp(s.EaseOutSec, 0, 600);
             _lengthMin.Value = (decimal)Math.Clamp(Math.Round(_session.LengthSec / 60), 1, 180);
             _crossfade.Value = (decimal)Math.Clamp(_session.Playlist.CrossfadeSec, 0, 20);
+            var live = _session.Live;
+            _liveOn.Checked = live != null;
+            if (live != null)
+            {
+                var recent = _prefs.RecentStations.FirstOrDefault(r => r.Link == live.Link);
+                SetLinkText(recent?.Name ?? live.Link);
+                if (Enum.TryParse<LiveEndAction>(live.EndAction, out var end)) _liveEnd.SelectedIndex = (int)end;
+            }
             _editor.LengthSec = CurrentLength();
             _editor.Program = _session.Program;
         }
@@ -638,6 +659,9 @@ internal sealed class MainForm : Form
         s.MusicGainDb = (double)_musicGain.Value;
         s.EaseInSec = (double)_easeIn.Value;
         s.EaseOutSec = (double)_easeOut.Value;
+        _session.Live = _liveOn.Checked
+            ? new LiveStreamSource { Link = LiveTemplate(out string? name), Name = name, EndAction = SelectedLiveEnd.ToString() }
+            : null;
     }
 
     private void SetPresetSilently(int index)
@@ -920,7 +944,7 @@ internal sealed class MainForm : Form
         _session.Playlist.Entries = songs.Select(s => s.Entry).ToList();
         _timeline = songs.Count > 0 ? AudioIO.Timeline(songs, _session.Playlist.CrossfadeSec) : null;
         ApplySessionToUi(); // the saved beat program is used as it is, not stretched
-        _lengthMin.Enabled = _songs.Count == 0;
+        _lengthMin.Enabled = _songs.Count == 0 || _liveOn.Checked;
         RefreshSongList();
         SetPresetSilently(_preset.Items.Count - 1);
         _presetInfo.Text = "Loaded from session file.";
@@ -941,13 +965,12 @@ internal sealed class MainForm : Form
         catch (Exception ex) { ShowError($"Couldn't read that Mind WorkStation session.\n\n{ex.Message}"); return; }
 
         StopPlayback();
+        ReadUiIntoSession();
         var imported = result.Session;
-        bool hasMusic = _songs.Count > 0;
-        if (hasMusic)
-        {
-            imported.Program.Rescale(result.OriginalLengthSec, CurrentLength());
-            imported.Playlist = _session.Playlist;
-        }
+        bool hasMusic = _songs.Count > 0 && !_liveOn.Checked;
+        if (hasMusic) imported.Program.Rescale(result.OriginalLengthSec, CurrentLength());
+        if (_songs.Count > 0) imported.Playlist = _session.Playlist;
+        imported.Live = _session.Live; // stays on the live station, if one was set
         _session = imported;
         ApplySessionToUi();
         _lengthMin.Enabled = !hasMusic;
@@ -1282,6 +1305,7 @@ internal sealed class MainForm : Form
                 if (dry != _liveDry) { _liveDry = dry; ShowLiveStatus(); }
             }
         }
+        UpdateLiveLight();
     }
 
     private static string FormatTime(double sec) =>
@@ -1365,12 +1389,13 @@ internal sealed class MainForm : Form
         if (_output != null || _liveConnecting) StopPlayback();
         double playlistLen = _timeline != null ? (double)_timeline.TotalFrames / _timeline.SampleRate : _session.LengthSec;
         double old = live ? playlistLen : _session.LengthSec;
-        _editor.Rescale(old, CurrentLength());
+        if (!_loadingUi) { _editor.Rescale(old, CurrentLength()); MarkDirty(); }
         _lengthMin.Enabled = _songs.Count == 0 || live;
         _lengthLabel.Text = live ? "Program length (min):" : "Length without music (min):";
         _seek.Enabled = !live;
-        _liveEnd.Visible = _endNow.Visible = live;
+        _liveEnd.Visible = _endNow.Visible = _streamSettings.Visible = live;
         if (_exportCts == null) _exportWav.Enabled = _exportMp3.Enabled = !live && _play.Enabled;
+        if (_loadingUi) return;
         SetCue(0);
         SetStatus(live
             ? "Live stream: paste the station's link, set the program length, then Play. After the program's last point the beat holds steady. Live streams can't be exported."
@@ -1382,10 +1407,15 @@ internal sealed class MainForm : Form
     {
         StopPlayback();
         ReadUiIntoSession();
-        string link = _liveLink.Text.Trim();
-        if (link.Length == 0)
+        string? link = ResolveLiveLink(out string template);
+        if (template.Length == 0)
         {
             ShowError("Paste a stream link first: the station's .pls link, or its direct stream link.");
+            return;
+        }
+        if (link == null)
+        {
+            ShowError("This link needs your listen key, but none is saved. Open Stream settings… and paste the key there, or paste the full link with its key in it.");
             return;
         }
         int version = ++_liveVersion;
@@ -1398,7 +1428,8 @@ internal sealed class MainForm : Form
         {
             reader = await LiveStreamReader.OpenAsync(link, cts.Token);
             if (version != _liveVersion || _closing || IsDisposed) return;
-            var source = new LiveSource(reader.SampleRate);
+            var source = new LiveSource(reader.SampleRate, _prefs.LiveBufferSec);
+            RememberStation(reader.StationName, template);
             _liveStation = reader.StationName;
             _liveTitle = "";
             _liveState = "Live";
@@ -1452,7 +1483,7 @@ internal sealed class MainForm : Form
         LiveStreamReader? reader = null;
         try
         {
-            reader = await LiveStreamReader.OpenAsync(_liveLink.Text.Trim(), cts.Token);
+            reader = await LiveStreamReader.OpenAsync(ResolveLiveLink(out _) ?? throw new IOException("The listen key is no longer saved. Open Stream settings… to add it."), cts.Token);
             if (version != _liveVersion || _closing || IsDisposed) return;
             if (reader.SampleRate != source.SampleRate)
             {
@@ -1504,12 +1535,12 @@ internal sealed class MainForm : Form
     private async Task<bool> WaitForBufferAsync(LiveSource source, int version, CancellationToken ct)
     {
         var started = DateTime.UtcNow;
-        while (source.BufferedSec < LiveSource.StartSec)
+        while (source.BufferedSec < source.StartSec)
         {
             await Task.Delay(100, ct);
             if (version != _liveVersion || _closing || IsDisposed) return false;
             if (DateTime.UtcNow - started > TimeSpan.FromSeconds(30)) break; // play anyway: the source waits for audio itself
-            int pct = Math.Min(99, (int)(100 * source.BufferedSec / LiveSource.StartSec));
+            int pct = Math.Min(99, (int)(100 * source.BufferedSec / source.StartSec));
             SetStatus(_liveState == "Live" ? $"Buffering {_liveStation}… {pct}%" : $"{_liveState} {_liveStation}");
         }
         return true;
@@ -1546,6 +1577,113 @@ internal sealed class MainForm : Form
         }
         SetStatus(text);
     }
+
+    /// <summary>The coloured light left of the status: connecting, live (and how much is buffered), dropout, reconnecting.</summary>
+    private void UpdateLiveLight()
+    {
+        bool show = _liveOn.Checked && (_playingLive || _liveConnecting);
+        if (_liveLight.Visible != show) _liveLight.Visible = show;
+        if (!show) return;
+        string word;
+        Color color;
+        if (_liveConnecting) { word = "Connecting"; color = Color.DarkOrange; }
+        else if (_output?.PlaybackState == PlaybackState.Paused) { word = "Paused"; color = SystemColors.GrayText; }
+        else if (_liveState.StartsWith("Reconnecting", StringComparison.Ordinal)) { word = "Reconnecting"; color = Color.Firebrick; }
+        else if (_liveDry) { word = "Dropout"; color = Color.Firebrick; }
+        else { word = "Live"; color = Color.ForestGreen; }
+        string text = word == "Live" && _liveSource != null ? $"● Live · {_liveSource.BufferedSec:0.0} s buffered" : $"● {word}";
+        if (_liveLight.Text != text) _liveLight.Text = text;
+        if (_liveLight.ForeColor != color) _liveLight.ForeColor = color;
+    }
+
+    /// <summary>A pasted link with a key in it: the key is saved (encrypted) and the box keeps the link with {key}.</summary>
+    private void OnLiveLinkChanged()
+    {
+        if (_settingLink || _loadingUi) return;
+        MarkDirty();
+        string text = _liveLink.Text.Trim();
+        if (text.Length > 0 && !_liveOn.Checked) _liveOn.Checked = true;
+        var (link, key) = StreamLinks.SplitKey(text);
+        if (key == null) return;
+        try { StreamKeyStore.Save(_prefs, key); }
+        catch (Exception ex)
+        {
+            AppLog.Error(ex, "Saving the listen key");
+            ShowError($"Couldn't save the listen key.\n\n{ex.Message}");
+            return;
+        }
+        BeginInvoke(() => SetLinkText(link)); // not from inside the box's own change event
+        SetStatus("Your listen key was taken out of the link and saved, encrypted for your Windows account. The link shows {key} where it goes.");
+    }
+
+    private void SetLinkText(string text)
+    {
+        _settingLink = true;
+        try
+        {
+            _liveLink.Text = text;
+            _liveLink.SelectionStart = text.Length;
+        }
+        finally { _settingLink = false; }
+    }
+
+    /// <summary>The link to play: a recent station's (picked by name) or what's in the box, with the saved key put
+    /// back in. Null if it needs a key and none is saved. <paramref name="template"/> is the link without the key.</summary>
+    private string? ResolveLiveLink(out string template)
+    {
+        template = LiveTemplate(out _);
+        if (!StreamLinks.NeedsKey(template)) return template;
+        string? key = StreamKeyStore.Load(_prefs);
+        return key == null ? null : StreamLinks.InsertKey(template, key);
+    }
+
+    /// <summary>The link in the box (or the recent station picked by name), with any key taken out.</summary>
+    private string LiveTemplate(out string? name)
+    {
+        string text = _liveLink.Text.Trim();
+        var recent = _prefs.RecentStations.FirstOrDefault(s => s.Name == text);
+        name = recent?.Name;
+        return StreamLinks.SplitKey(recent?.Link ?? text).Link;
+    }
+
+    /// <summary>Puts a station that just connected at the top of the recent list (at most 10).</summary>
+    private void RememberStation(string name, string template)
+    {
+        var list = _prefs.RecentStations;
+        list.RemoveAll(s => s.Link == template || s.Name == name);
+        list.Insert(0, new RecentStation { Name = name, Link = template });
+        if (list.Count > 10) list.RemoveRange(10, list.Count - 10);
+        _prefs.Save();
+        RefreshRecentStations();
+    }
+
+    private void RefreshRecentStations()
+    {
+        string text = _liveLink.Text;
+        _settingLink = true;
+        try
+        {
+            _liveLink.BeginUpdate();
+            _liveLink.Items.Clear();
+            foreach (var s in _prefs.RecentStations) _liveLink.Items.Add(s);
+            _liveLink.EndUpdate();
+            _liveLink.Text = text;
+        }
+        finally { _settingLink = false; }
+    }
+
+    private void OpenStreamSettings()
+    {
+        using var dlg = new StreamSettingsForm(_prefs);
+        if (dlg.ShowDialog(this) != DialogResult.OK) return;
+        RefreshRecentStations();
+        SetStatus(StreamKeyStore.HasKey(_prefs)
+            ? "Stream settings saved. Your listen key is stored, encrypted."
+            : "Stream settings saved. No listen key is stored.");
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, string lParam);
 
     private LiveEndAction SelectedLiveEnd => (LiveEndAction)Math.Max(0, _liveEnd.SelectedIndex);
 

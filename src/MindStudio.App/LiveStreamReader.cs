@@ -4,11 +4,11 @@ using NAudio.Wave;
 namespace MindStudio.App;
 
 /// <summary>
-/// Listens to an internet radio station (Shoutcast / Icecast MP3, e.g. DI.FM) on a background thread and feeds the
-/// decoded audio into a <see cref="LiveSource"/>.
+/// Listens to an internet radio station (Shoutcast / Icecast, MP3 or AAC, e.g. DI.FM) on a background thread and
+/// feeds the decoded audio into a <see cref="LiveSource"/>.
 ///
 /// <see cref="OpenAsync"/> turns the link into stream addresses (reading a .pls or .m3u if that's what it is),
-/// connects, and reads the first MP3 frame to learn the sample rate. <see cref="Start"/> then keeps the audio
+/// connects, and decodes the first audio to learn the sample rate. <see cref="Start"/> then keeps the audio
 /// flowing. If the connection drops or stalls, it reconnects by itself: the same server first, then the playlist's
 /// backup servers, waiting 1, 2, 4 and then 8 seconds between tries, until it's disposed.
 ///
@@ -54,7 +54,7 @@ internal sealed class LiveStreamReader : IDisposable
         return client;
     }
 
-    /// <summary>Resolves the link and connects to the first server that answers with MP3 audio.</summary>
+    /// <summary>Resolves the link and connects to the first server that answers with MP3 or AAC audio.</summary>
     public static async Task<LiveStreamReader> OpenAsync(string link, CancellationToken ct)
     {
         var (urls, title) = await ResolveAsync(link.Trim(), ct);
@@ -150,15 +150,10 @@ internal sealed class LiveStreamReader : IDisposable
                 if (conn.Icy.Title is { } title) OnTitle(title);
                 StatusChanged?.Invoke("Live");
                 attempt = 0;
-                using var decoder = new Decoder(SampleRate);
-                var frame = conn.FirstFrame;
-                conn.FirstFrame = null;
                 while (!token.IsCancellationRequested)
                 {
-                    frame ??= Mp3Frame.LoadFromStream(conn.Icy);
-                    if (frame == null) throw new EndOfStreamException("The station closed the stream.");
-                    decoder.Decode(frame, sink, generation, token);
-                    frame = null;
+                    if (!conn.Decoder.DecodeNext(sink, generation, token))
+                        throw new EndOfStreamException("The station closed the stream.");
                 }
             }
             catch (Exception ex) when (!token.IsCancellationRequested)
@@ -171,6 +166,7 @@ internal sealed class LiveStreamReader : IDisposable
                 conn.Icy.TitleChanged -= OnTitle;
                 _current = null;
                 conn.Dispose();
+                conn.Decoder.Dispose();
                 conn = null;
             }
         }
@@ -188,21 +184,20 @@ internal sealed class LiveStreamReader : IDisposable
         _current?.Dispose();
     }
 
-    /// <summary>One open connection to a stream server, positioned just after its first MP3 frame.</summary>
+    /// <summary>One open connection to a stream server, with its decoder ready (the first audio already decoded).</summary>
     private sealed class Connection : IDisposable
     {
         private readonly HttpResponseMessage _response;
         public IcyStream Icy { get; }
-        public Mp3Frame? FirstFrame { get; set; }
-        public int SampleRate { get; }
+        public IStreamDecoder Decoder { get; }
+        public int SampleRate => Decoder.SampleRate;
         public string? Name { get; }
 
-        private Connection(HttpResponseMessage response, IcyStream icy, Mp3Frame first, string? name)
+        private Connection(HttpResponseMessage response, IcyStream icy, IStreamDecoder decoder, string? name)
         {
             _response = response;
             Icy = icy;
-            FirstFrame = first;
-            SampleRate = first.SampleRate;
+            Decoder = decoder;
             Name = name;
         }
 
@@ -224,15 +219,16 @@ internal sealed class LiveStreamReader : IDisposable
                     throw new IOException("The station refused the connection. If it needs a listen key, check the key is current.");
                 response.EnsureSuccessStatusCode();
                 string type = response.Content.Headers.ContentType?.MediaType?.ToLowerInvariant() ?? "";
-                if (type.Contains("aac") || type.Contains("mp4") || type.Contains("ogg") || type.Contains("opus"))
-                    throw new NotSupportedException($"This station sends {type} audio. Only MP3 streams are supported for now.");
+                if (type.Contains("mp4") || type.Contains("ogg") || type.Contains("opus") || type.Contains("flac") || type.Contains("mpegurl"))
+                    throw new NotSupportedException($"This station sends {type} audio. MP3 and AAC streams are supported.");
+                bool aac = type.Contains("aac");
                 int metaInt = Header(response, "icy-metaint") is { } mi && int.TryParse(mi, out int m) ? m : 0;
                 string? name = Header(response, "icy-name");
                 var raw = await response.Content.ReadAsStreamAsync(timeout.Token);
                 var icy = new IcyStream(raw, metaInt, StallTimeout);
-                var first = await Task.Run(() => Mp3Frame.LoadFromStream(icy), timeout.Token)
-                            ?? throw new IOException("The stream sent no audio.");
-                return new Connection(response, icy, first, string.IsNullOrWhiteSpace(name) ? null : name.Trim());
+                IStreamDecoder decoder = await Task.Run<IStreamDecoder>(
+                    () => aac ? new AacStreamDecoder(icy) : new Mp3StreamDecoder(icy), timeout.Token);
+                return new Connection(response, icy, decoder, string.IsNullOrWhiteSpace(name) ? null : name.Trim());
             }
             catch
             {
@@ -248,23 +244,66 @@ internal sealed class LiveStreamReader : IDisposable
         {
             try { Icy.Dispose(); } catch (Exception) { }
             try { _response.Dispose(); } catch (Exception) { }
+            // The decoder is left to the thread that uses it (see Pump), so it's never freed mid-decode.
         }
     }
 
-    /// <summary>MP3 frames to float samples, with Windows' MP3 decoder (the same one used for MP3 files).</summary>
-    private sealed class Decoder : IDisposable
+    /// <summary>Turns a stream's frames into float samples for the <see cref="LiveSource"/>.</summary>
+    private interface IStreamDecoder : IDisposable
     {
-        private readonly int _rate;
+        int SampleRate { get; }
+
+        /// <summary>Reads and decodes the next frame into <paramref name="sink"/>. False at the end of the stream.</summary>
+        bool DecodeNext(LiveSource sink, int generation, CancellationToken token);
+    }
+
+    /// <summary>Interleaved 16-bit PCM to left and right (mono to both; past two channels, the first two).</summary>
+    private sealed class PcmSplitter
+    {
+        private float[] _l = new float[4096], _r = new float[4096];
+
+        public void Write(byte[] pcm, int bytes, int channels, LiveSource sink, int generation, CancellationToken token)
+        {
+            int frames = bytes / (2 * channels);
+            if (frames <= 0 || token.IsCancellationRequested) return;
+            if (_l.Length < frames) { _l = new float[frames]; _r = new float[frames]; }
+            for (int f = 0; f < frames; f++)
+            {
+                int i = f * channels * 2;
+                float left = BitConverter.ToInt16(pcm, i) / 32768f;
+                _l[f] = left;
+                _r[f] = channels > 1 ? BitConverter.ToInt16(pcm, i + 2) / 32768f : left;
+            }
+            sink.Write(generation, _l, _r, frames);
+        }
+    }
+
+    /// <summary>MP3 frames to samples, with Windows' MP3 decoder (the same one used for MP3 files).</summary>
+    private sealed class Mp3StreamDecoder : IStreamDecoder
+    {
+        private readonly IcyStream _icy;
+        private Mp3Frame? _pending;
         private IMp3FrameDecompressor? _dec;
         private int _channels = -1;
         private readonly byte[] _pcm = new byte[1152 * 2 * 2 * 8];
-        private float[] _l = new float[4096], _r = new float[4096];
+        private readonly PcmSplitter _split = new();
 
-        public Decoder(int rate) { _rate = rate; }
-
-        public void Decode(Mp3Frame frame, LiveSource sink, int generation, CancellationToken token)
+        /// <summary>Reads the first frame, to learn the sample rate.</summary>
+        public Mp3StreamDecoder(IcyStream icy)
         {
-            if (frame.SampleRate != _rate) return; // a stray frame at another rate: skip it
+            _icy = icy;
+            _pending = Mp3Frame.LoadFromStream(icy) ?? throw new IOException("The stream sent no audio.");
+            SampleRate = _pending.SampleRate;
+        }
+
+        public int SampleRate { get; }
+
+        public bool DecodeNext(LiveSource sink, int generation, CancellationToken token)
+        {
+            var frame = _pending ?? Mp3Frame.LoadFromStream(_icy);
+            _pending = null;
+            if (frame == null) return false;
+            if (frame.SampleRate != SampleRate) return true; // a stray frame at another rate: skip it
             int ch = frame.ChannelMode == ChannelMode.Mono ? 1 : 2;
             if (_dec == null || ch != _channels)
             {
@@ -273,20 +312,69 @@ internal sealed class LiveStreamReader : IDisposable
                 _channels = ch;
             }
             int bytes = _dec.DecompressFrame(frame, _pcm, 0);
-            int outCh = _dec.OutputFormat.Channels;
-            int frames = bytes / (2 * outCh);
-            if (frames <= 0 || token.IsCancellationRequested) return;
-            if (_l.Length < frames) { _l = new float[frames]; _r = new float[frames]; }
-            for (int f = 0; f < frames; f++)
-            {
-                int i = f * outCh * 2;
-                float left = BitConverter.ToInt16(_pcm, i) / 32768f;
-                _l[f] = left;
-                _r[f] = outCh > 1 ? BitConverter.ToInt16(_pcm, i + 2) / 32768f : left;
-            }
-            sink.Write(generation, _l, _r, frames);
+            _split.Write(_pcm, bytes, _dec.OutputFormat.Channels, sink, generation, token);
+            return true;
         }
 
         public void Dispose() => _dec?.Dispose();
+    }
+
+    /// <summary>AAC (ADTS) frames to samples, with Windows' AAC decoder. Covers AAC-LC and HE-AAC (AAC+).</summary>
+    private sealed class AacStreamDecoder : IStreamDecoder
+    {
+        private readonly AdtsReader _reader;
+        private readonly AacDecoder _dec;
+        private readonly PcmSplitter _split = new();
+        private byte[]? _pendingPcm;
+        private int _pendingBytes;
+
+        /// <summary>Decodes until the first sound comes out, which settles the real sample rate (HE-AAC doubles it).</summary>
+        public AacStreamDecoder(IcyStream icy)
+        {
+            _reader = new AdtsReader(icy);
+            var frame = _reader.ReadFrame(out var header) ?? throw new IOException("The stream sent no audio.");
+            _dec = new AacDecoder(header);
+            try
+            {
+                for (int tries = 0; tries < 50; tries++)
+                {
+                    int bytes = _dec.Decode(frame);
+                    if (bytes > 0)
+                    {
+                        _pendingPcm = _dec.Output.AsSpan(0, bytes).ToArray();
+                        _pendingBytes = bytes;
+                        SampleRate = _dec.SampleRate;
+                        return;
+                    }
+                    frame = _reader.ReadFrame(out _) ?? throw new IOException("The stream ended before any sound.");
+                }
+                throw new IOException("The AAC stream didn't decode to any sound.");
+            }
+            catch
+            {
+                _dec.Dispose();
+                throw;
+            }
+        }
+
+        public int SampleRate { get; }
+
+        public bool DecodeNext(LiveSource sink, int generation, CancellationToken token)
+        {
+            if (_pendingPcm != null)
+            {
+                _split.Write(_pendingPcm, _pendingBytes, _dec.Channels, sink, generation, token);
+                _pendingPcm = null;
+                return true;
+            }
+            var frame = _reader.ReadFrame(out _);
+            if (frame == null) return false;
+            int bytes = _dec.Decode(frame);
+            if (_dec.SampleRate != SampleRate) throw new IOException("The AAC stream changed its sample rate.");
+            _split.Write(_dec.Output, bytes, _dec.Channels, sink, generation, token);
+            return true;
+        }
+
+        public void Dispose() => _dec.Dispose();
     }
 }

@@ -21,6 +21,13 @@ public sealed class Session
     /// <summary>Used when there is no music (tones only).</summary>
     public double LengthSec { get; set; } = 600;
 
+    /// <summary>
+    /// Set when the session plays a live internet stream instead of the playlist. <see cref="LengthSec"/> is then the
+    /// program's length. The stream's private key is never saved: the link keeps {key} in its place.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public LiveStreamSource? Live { get; set; }
+
     public BeatProgram Program { get; set; } = Presets.All[0].ToProgram(600);
     public EntrainmentSettings Settings { get; set; } = new();
 
@@ -30,7 +37,11 @@ public sealed class Session
         Converters = { new JsonStringEnumConverter() },
     };
 
-    public string ToJson() => JsonSerializer.Serialize(this, Json);
+    public string ToJson()
+    {
+        if (Live != null) Live.Link = StreamLinks.SplitKey(Live.Link ?? "").Link; // a key must never reach the file
+        return JsonSerializer.Serialize(this, Json);
+    }
 
     public static Session FromJson(string json)
     {
@@ -68,4 +79,14 @@ public sealed class Session
         }
         return s;
     }
+}
+
+/// <summary>A live stream as a session's music: the station link (key taken out), its name, and how the program ends.</summary>
+public sealed class LiveStreamSource
+{
+    public string Link { get; set; } = "";
+    public string? Name { get; set; }
+
+    /// <summary>"Hold", "FadeOut" or "Stop".</summary>
+    public string EndAction { get; set; } = "Hold";
 }

@@ -143,7 +143,7 @@ public class LiveStreamTests
     public void PlaysOnceBufferedThenFadesToSilenceWhenDry()
     {
         var src = new LiveSource(Sr);
-        int frames = (int)(LiveSource.StartSec * Sr) + Sr; // four seconds
+        int frames = (int)(LiveSource.DefaultStartSec * Sr) + Sr; // four seconds
         var (l, r) = Tone(frames);
         src.Write(src.Generation, l, r, frames);
 
@@ -165,7 +165,7 @@ public class LiveStreamTests
     public void ResumesAfterADropoutOnceASecondIsBuffered()
     {
         var src = new LiveSource(Sr);
-        var (l, r) = Tone((int)(LiveSource.StartSec * Sr));
+        var (l, r) = Tone((int)(LiveSource.DefaultStartSec * Sr));
         src.Write(src.Generation, l, r, l.Length);
         var junkL = new float[l.Length + 100];
         var junkR = new float[l.Length + 100];
@@ -295,5 +295,166 @@ public class LiveStreamTests
             Assert.Equal(p.CyclesUntil(t), held.CyclesUntil(t), 9);
         }
         Assert.Equal(4, p.Nodes.Count); // the original is left alone
+    }
+
+    // ───────── keys and drift ─────────
+
+    [Theory]
+    [InlineData("https://listen.example.fm/premium_high/ch.pls?listen_key=0123abcdef", "https://listen.example.fm/premium_high/ch.pls?listen_key={key}", "0123abcdef")]
+    [InlineData("http://prem4.example.fm:80/ch_hi?0123abcdef99", "http://prem4.example.fm:80/ch_hi?{key}", "0123abcdef99")]
+    [InlineData("http://x.example/s?a=1&token=T0K3N&b=2", "http://x.example/s?a=1&token={key}&b=2", "T0K3N")]
+    [InlineData("https://listen.example.fm/ch.pls?listen_key={key}", "https://listen.example.fm/ch.pls?listen_key={key}", null)]
+    [InlineData("http://ice.example.org:8000/stream.mp3", "http://ice.example.org:8000/stream.mp3", null)]
+    public void KeysAreSplitOffAndPutBack(string input, string link, string? key)
+    {
+        var split = StreamLinks.SplitKey(input);
+        Assert.Equal(link, split.Link);
+        Assert.Equal(key, split.Key);
+        if (key != null)
+        {
+            Assert.True(StreamLinks.NeedsKey(split.Link));
+            Assert.Equal(input, StreamLinks.InsertKey(split.Link, key));
+        }
+    }
+
+    /// <summary>Plays a live source for <paramref name="seconds"/>, with the "server" sending at
+    /// <paramref name="sendRate"/> times the sound card's speed, in 0.1 s bursts.</summary>
+    private static LiveSource RunWithDrift(double sendRate, double seconds, double startLevelSec)
+    {
+        var src = new LiveSource(Sr);
+        var (l, r) = Tone(10 * Sr);
+        int at = 0;
+        void Send(int n) { while (n > 0) { int k = Math.Min(n, l.Length - at); src.Write(src.Generation, l[at..(at + k)], r[at..(at + k)], k); at = (at + k) % l.Length; n -= k; } }
+        Send((int)(startLevelSec * Sr));
+        var o = new float[Sr / 10];
+        var o2 = new float[Sr / 10];
+        double owed = 0;
+        for (int block = 0; block < seconds * 10; block++)
+        {
+            owed += sendRate * Sr / 10;
+            int n = (int)owed;
+            owed -= n;
+            Send(n);
+            src.Read(o, o2, o.Length);
+        }
+        return src;
+    }
+
+    [Fact]
+    public void AServerThatRunsFastIsSkippedBackTowardTheStartLevel()
+    {
+        var src = RunWithDrift(1.002, 1500, 3); // 0.2% fast (far more than real clocks): 3 s too much after 25 minutes
+        Assert.True(src.Skips > 0);
+        Assert.Equal(0, src.Repeats);
+        Assert.Equal(0, src.Dropouts);
+        Assert.True(src.BufferedSec < LiveSource.DefaultStartSec + LiveSource.DriftHighSec + 1);
+    }
+
+    [Fact]
+    public void AServerThatRunsSlowIsStretchedInsteadOfDroppingOut()
+    {
+        var src = RunWithDrift(0.998, 1800, 3); // 0.2% slow: would run dry after 25 minutes
+        Assert.True(src.Repeats > 0);
+        Assert.Equal(0, src.Skips);
+        Assert.Equal(0, src.Dropouts);
+    }
+
+    [Fact]
+    public void ASteadyServerIsLeftAlone()
+    {
+        var src = RunWithDrift(1.0, 120, 3);
+        Assert.Equal(0, src.Skips);
+        Assert.Equal(0, src.Repeats);
+        Assert.Equal(0, src.Dropouts);
+    }
+
+    [Fact]
+    public void BufferSizeIsAdjustable()
+    {
+        var src = new LiveSource(Sr, 1.5);
+        Assert.Equal(1.5, src.StartSec);
+        var (l, r) = Tone((int)(1.6 * Sr));
+        src.Write(src.Generation, l, r, l.Length);
+        var o = new float[Sr / 10];
+        var o2 = new float[Sr / 10];
+        src.Read(o, o2, o.Length);
+        Assert.True(src.IsPlayingAudio);
+    }
+
+    // ───────── AAC frames ─────────
+
+    /// <summary>A fake ADTS frame: a real header (AAC-LC, no checksum) and a payload of <paramref name="fill"/>.</summary>
+    private static byte[] AdtsFrame(int rateIndex, int channels, int payload, byte fill)
+    {
+        int len = 7 + payload;
+        var f = new byte[len];
+        f[0] = 0xFF;
+        f[1] = 0xF1;                                                  // MPEG-4, layer 0, no checksum
+        f[2] = (byte)((1 << 6) | (rateIndex << 2) | (channels >> 2)); // profile 1 = AAC-LC
+        f[3] = (byte)(((channels & 3) << 6) | (len >> 11));
+        f[4] = (byte)((len >> 3) & 0xFF);
+        f[5] = (byte)(((len & 7) << 5) | 0x1F);
+        f[6] = 0xFC;
+        for (int i = 7; i < len; i++) f[i] = fill;
+        return f;
+    }
+
+    [Fact]
+    public void AdtsHeadersAreRead()
+    {
+        Assert.True(AdtsReader.TryParse(AdtsFrame(4, 2, 300, 0), out var h));
+        Assert.Equal(44100, h.SampleRate);
+        Assert.Equal(2, h.Channels);
+        Assert.Equal(307, h.FrameLength);
+        Assert.True(AdtsReader.TryParse(AdtsFrame(6, 1, 10, 0), out h));
+        Assert.Equal(24000, h.SampleRate); // HE-AAC streams often say the half rate here
+        Assert.False(AdtsReader.TryParse(new byte[] { 0xFF, 0xFB, 0x90, 0, 0, 0, 0 }, out _)); // an MP3 header, not AAC
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(5)]
+    [InlineData(100000)]
+    public void AdtsFramesAreFoundEvenWhenJoiningMidFrame(int trickle)
+    {
+        var wire = new List<byte> { 0x12, 0x34, 0xFF, 0x00, 0x99 };     // the tail end of a frame we joined during
+        var frames = new[] { AdtsFrame(3, 2, 200, 0xA1), AdtsFrame(3, 2, 50, 0xA2), AdtsFrame(3, 2, 1000, 0xA3) };
+        foreach (var f in frames) wire.AddRange(f);
+        var reader = new AdtsReader(new TrickleStream(wire.ToArray(), trickle));
+        foreach (var expected in frames)
+        {
+            var got = reader.ReadFrame(out var h);
+            Assert.Equal(expected, got);
+            Assert.Equal(48000, h.SampleRate);
+        }
+        Assert.Null(reader.ReadFrame(out _));
+    }
+
+    // ───────── saving a live session ─────────
+
+    [Fact]
+    public void ALiveSessionSavesItsStationButNeverTheKey()
+    {
+        var session = new Session
+        {
+            LengthSec = 1800,
+            Live = new LiveStreamSource { Link = "https://listen.example.fm/premium/ch.pls?listen_key=SECRET123", Name = "Example - Channel", EndAction = "FadeOut" },
+        };
+        string json = session.ToJson();
+        Assert.DoesNotContain("SECRET123", json);
+        var back = Session.FromJson(json);
+        Assert.NotNull(back.Live);
+        Assert.Equal("https://listen.example.fm/premium/ch.pls?listen_key={key}", back.Live!.Link);
+        Assert.Equal("Example - Channel", back.Live.Name);
+        Assert.Equal("FadeOut", back.Live.EndAction);
+        Assert.Equal(1800, back.LengthSec);
+    }
+
+    [Fact]
+    public void APlaylistSessionHasNoLivePart()
+    {
+        string json = new Session().ToJson();
+        Assert.DoesNotContain("\"Live\"", json);
+        Assert.Null(Session.FromJson(json).Live);
     }
 }
