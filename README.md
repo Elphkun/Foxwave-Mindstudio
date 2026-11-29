@@ -1,48 +1,143 @@
 # Mind Studio
 
-A modern take on Brain Sound Studio. It entrains music you choose by pulsing it at a brainwave rate that changes over time. You can also add binaural, monaural or isochronic tones that follow the same beat program. Then you export the result as WAV or MP3.
+> **Working name.** "Mind Studio" is a placeholder; the app will get its own name before a 1.0 release.
 
-## Run it in Visual Studio Community
+Mind Studio is a free Windows app for **brainwave entrainment in music**. You pick your own songs (or an internet radio stream), draw a *beat program* that says how fast a gentle pulse should run over time, and Mind Studio weaves that pulse into the music as it plays. You can also add binaural, monaural or isochronic tones underneath. Listen live, or export the finished session as a WAV or MP3 file.
 
-1. In the Visual Studio Installer, make sure the **.NET desktop development** workload is installed.
-2. Open `MindStudio.sln`.
-3. Press **F5**. NuGet downloads NAudio automatically on the first build.
+It is an independent, from-scratch take on the idea behind older "brain sound" studio apps that are no longer available.
 
-You need Windows 10 or 11, because the app uses Windows' own codecs to read MP3/M4A and write MP3.
+---
 
-## Using it
+## ⚠️ Health and safety: please read first
 
-1. Build a **playlist** in the Music panel: **Add…** (pick several files at once) or drop files from Explorer onto it, then drag songs up and down the list (or use **▲ Up / ▼ Down**) to order them, **Remove** (or Delete) and **Clear**. Select one song to set, under the list, how much to **skip at its start**, how much to **cut from its end**, and its **level** in dB. MP3, WAV, FLAC and M4A all work, and songs at different sample rates are converted to the first song's rate. The songs play back to back, overlapping by the **crossfade** (3 seconds by default, 0 for a straight join with a tiny fade), and the panel shows each song's length and where it starts. Files that can't be read (or are copy-protected) are skipped with a note. Leave the playlist empty for tones only, with the length in minutes at the top.
-2. Pick a **preset**, or shape the **beat program** yourself. Click to add a point, drag to move it, double-click it to type an exact rate (0.5–40 Hz) and time, and right-click to delete it. The time box takes 90, 1:30 or 1:02:03.5 and keeps the point between its neighbours (Tab switches boxes, Up/Down step the rate by 0.5 Hz or the time by 1 s, Shift+Up/Down by 10 s; Enter applies, Esc cancels). For long sessions, the mouse wheel zooms the time axis around the cursor (down to 10 seconds), Shift+wheel or the scroll bar under the graph scrolls, and Home or double-clicking the time axis shows the whole session again; while zoomed in, the view pages along when the playhead runs off its edge. Ctrl+Z undoes and Ctrl+Y (or Ctrl+Shift+Z) redoes these edits. The beat rate glides between points. Dashed lines mark where each song starts. When songs are added, removed, reordered or the crossfade changes, the whole program stretches to the new length (and its undo history with it), so the shape of the session stays the same. The coloured bands show delta, theta, alpha, SMR, beta and gamma.
-3. Choose how the music gets entrained:
-   - **Volume pulse:** loudness dips once per beat. This is the strongest method.
-   - **Brightness pulse:** a filter opens and closes once per beat. It's gentler.
-   - **Only pulse one frequency band** (on by default): the volume and left-right pulses touch only 200–700 Hz of the music and leave the rest untouched. Mind WorkStation did the same with its "frequency band selector", and it sounds far subtler than pulsing the whole mix. Raise the top of the band if a track has little bass.
-   - **Left-right pulse:** the ears alternate. Use headphones for this one.
-   - **Pitch panning:** the pitch rises slightly in one ear while it falls in the other, swapping on every beat. It makes a binaural-style beat out of the music itself. Use headphones, and keep strength around 50% for music, since higher settings start to warble.
-   - **Strength** sets how deep the pulse goes. **Smooth ↔ sharp** sets its shape, from a soft wave to a crisp on/off.
-4. You can switch on one or two **tone layers**. **Pitch** is the tone you hear, and the beat program sets the pulse. Binaural needs headphones.
-5. **Play** starts listening straight away (the button turns into **Pause**, and **Space** does the same unless you're typing in a box; **Stop** goes back to the start): the sound is made as it plays, so there's nothing to render first, and any change you make while it plays is heard within a fraction of a second. Drag the position bar, or click or drag along the time axis under the graph, to jump anywhere (while stopped, that sets where Play will start); the beat stays in step. The label on the playhead shows the song you're hearing. Changes glide in over about 20 ms, so nothing clicks, and editing the playlist while it plays crosses over to the new one at the same moment without stopping. Tick **Hear original** to compare with the untouched music.
-6. **Export WAV…** or **Export MP3…** saves the result. The whole playlist becomes one file. MP3 export uses 320 kbps constant bit rate (at 48 kHz if the playlist's rate is something other than 44.1 or 48 kHz). Export streams the session straight to the file (many times faster than real time), so even very long sessions use little memory; click the button again to cancel. A gentle peak limiter keeps everything under -1 dBFS, and the status line says if it had to step in.
-7. **Open session…** also opens Mind WorkStation `.mws` files, such as the ones in MWS's "Default Sessions" folder. It brings in the beat program, the tones, the band limit and the pulse strengths. MWS sessions don't include their sound beds, so add your own music for them. A playlist you already have stays loaded, and the program is stretched to fit it. A short note lists anything that couldn't be carried over, such as light tracks or a different program in each ear.
-8. If the folder `_private\Default Sessions` (git-ignored) holds .mws sessions, their beat programs also show up in the preset list, named "MWS: …". To use another folder, set the environment variable `MINDSTUDIO_MWS_DIR`.
-9. **Save session…** writes a `.mindsession` file. It's readable JSON holding every setting and the playlist (each song's path, plus the path relative to the session file, so moving the folder keeps working; per-song trim and level can be set there too). If a song has moved when you open a session, you're asked to locate it; skip it to leave it out. Older single-song sessions open as a playlist of one. The title bar shows `*` when there are unsaved changes, and Mind Studio offers to save them before closing, opening another session or starting a **New session**.
-10. Mind Studio remembers its window position and size and the folders you last used for music, sessions and exports (in `%LOCALAPPDATA%\MindStudio\settings.json`). If something unexpected goes wrong, it shows a message and carries on instead of closing, and writes the details to `%LOCALAPPDATA%\MindStudio\logs`. (When you run from Visual Studio with F5, the debugger still stops on the error first; Ctrl+F5 runs without it.)
+**Do not use Mind Studio if you have epilepsy, a history of seizures, or photosensitivity, unless your doctor has said it is safe for you.**
 
-## How the code is laid out
+Mind Studio works by making sound pulse rhythmically, usually somewhere between 1 and 40 times a second. Rhythmic stimulation in this range can, in rare cases, trigger seizures in people who are prone to them, including people who have never had a seizure before. The risk is higher when the pulsing is sharp, when it is loud, and especially when it is combined with flashing or flickering light, such as light-and-sound glasses, strobes, music visualizers, or flashing video. Mind Studio itself shows no flashing visuals, but files you export can be played alongside them. Please don't do that.
 
-| Project | What it holds |
-| --- | --- |
-| `MindStudio.Engine` | The audio math only: beat program, presets, the streaming renderer, the limiter, session file. It has no Windows dependencies. |
-| `MindStudio.App` | The WinForms window, the beat-program graph, file loading, playback and export (NAudio). |
-| `tests/MindStudio.Engine.Tests` | Fast xUnit checks of the engine on synthetic audio: the stream matches the original renderer exactly, seeking stays in step, live edits don't click, the limiter holds its ceiling, playlist joins and seeks, sessions and the `.mws` importer. Run them from **Test Explorer** in Visual Studio, or `dotnet test`. |
+Stop listening right away and see a doctor if you notice any of these: dizziness, a strange feeling or aura, twitching, confusion, loss of awareness, nausea, a headache, or an unusual change in mood.
 
-The core is `EntrainmentStream` in `src/MindStudio.Engine/EntrainmentStream.cs`. It pulls audio a block at a time from a source (the playlist decoded and joined on the fly by `ChainedSource` in `Playlist.cs`, or silence for tones only), keeps every filter, delay line and oscillator running between blocks, and picks up new settings at the start of the next block. A single phase counter advances by `beatHz / sampleRate` on every sample, which keeps the pulses smooth while the beat rate glides; every effect and tone reads the same counter. When you jump to a new position, `BeatProgram.CyclesUntil` works out exactly where that counter would be, so the rhythm stays in step. Playback and export both use the stream, so no song is ever held in memory as a whole. `Renderer.Render` still renders a whole buffer in one go (used for tests).
+Please also:
+
+- **Never listen while driving, cycling, operating machinery, or doing anything that needs your full attention.** Sessions are designed to relax you or change your alertness, and some aim for drowsiness or sleep.
+- **Talk to a doctor first** if you are pregnant, have a heart condition or a pacemaker, have a psychiatric or neurological condition, take medication that affects the brain, or are under 18.
+- **Keep the volume moderate**, especially with headphones. Long sessions at high volume can damage your hearing.
+- **Don't combine** sessions with alcohol or recreational drugs.
+
+**This is not medical advice and Mind Studio is not a medical device.** It is not intended to diagnose, treat, cure or prevent any condition. Scientific research on brainwave entrainment is mixed, and the effects described here are what the technique *aims* for, not promises. Use it for relaxation and experimentation, at your own risk. The software is provided as is, without any warranty.
+
+---
+
+## What it does
+
+### Entrain your own music
+
+- **Playlist.** Add MP3, WAV, FLAC or M4A files (or drop them in from Explorer), put them in order, and they play back to back with a crossfade (3 seconds by default). For each song you can skip some of the start, cut some of the end, and adjust its level. Leave the playlist empty to hear tones on their own.
+- **Ways to pulse the music.** Turn on one or more:
+  - **Volume pulse:** the loudness dips once per beat. This is the strongest and most common method.
+  - **Brightness pulse:** a filter opens and closes once per beat, so the sound gets brighter and duller. It's gentler.
+  - **Left-right pulse:** the pulse alternates between your ears. Use headphones.
+  - **Pitch panning:** the pitch rises slightly in one ear while it falls in the other, swapping every beat. This makes a binaural-style beat out of the music itself. Use headphones.
+- **Only pulse one frequency band** (on by default). The volume and left-right pulses touch only one slice of the music (200 to 700 Hz to start with) and leave everything else alone. This sounds far more natural than pulsing the whole mix.
+- **Strength and shape.** Each effect has a strength, and a "smooth to sharp" control that goes from a soft wave to a crisp on/off.
+
+### Add tones (optional)
+
+Up to two tone layers that follow the same beat program:
+
+- **Binaural:** a slightly different pitch in each ear, so the beat is heard "inside your head". Needs headphones.
+- **Monaural:** two close pitches mixed together, so the beat is in the sound itself.
+- **Isochronic:** one pitch switching on and off at the beat rate.
+
+You set the pitch you hear and how loud the tone is.
+
+### Shape the session with a beat program
+
+The beat program is a graph of beat rate (0.5 to 40 Hz) over time. The rate glides smoothly from one point to the next. Coloured bands on the graph show the usual brainwave ranges: delta, theta, alpha, SMR, beta and gamma.
+
+- Start from a **preset**: Relax (alpha), Meditate (theta), Sleep (delta), Focus (SMR), Energize (beta), Wake up (theta to beta), or Steady 10 Hz. Presets stretch to fit however long your music is.
+- Or draw your own: click to add a point, drag to move it, double-click to type an exact rate and time, right-click to delete. Ctrl+Z and Ctrl+Y undo and redo.
+- For long sessions, the mouse wheel zooms in on the time axis, and Shift+wheel or the scroll bar moves along it. Home shows the whole session again.
+- When the playlist changes length, the whole program stretches to match, so its shape stays the same.
+- An **ease-in** (30 seconds by default) and **ease-out** (10 seconds) fade the effects in and out so nothing starts or stops abruptly.
+
+### Listen and export
+
+- **Play** starts straight away; there is nothing to render first. Changes you make while it plays are heard within a fraction of a second, without clicks. Space pauses and resumes. Click the time axis or drag the position bar to jump anywhere.
+- **Hear original** lets you compare with the untouched music.
+- **Export WAV…** or **Export MP3…** (320 kbps) saves the whole playlist as one file, much faster than real time. A gentle limiter keeps the result from clipping.
+
+### Live internet radio
+
+Tick **Live stream** and paste a station's link (a `.pls` or `.m3u` playlist link, or a direct stream link). MP3 and AAC streams both work. Mind Studio entrains the stream as it plays.
+
+- Live mode is for listening only; it doesn't export.
+- You set how long the program runs, and choose what happens when it ends: **hold the last beat**, **fade out the entrainment** (the music keeps playing), or **stop playback**. **End now** finishes early.
+- It reconnects by itself if the stream drops, and shows the station's "now playing" title when the station sends one.
+- **Stream settings…** sets how many seconds to buffer and manages your list of recent stations.
+- **Private links stay private.** If a link contains a personal listen key, Mind Studio splits the key off, stores it encrypted for your Windows user account only, and puts a `{key}` placeholder in its place. The key is never written to session files or logs.
+
+### Sessions
+
+- **Save session…** writes a `.mindsession` file. It is plain, readable JSON with every setting and the playlist. Songs are found again even if you move the whole folder.
+- **Open session…** opens `.mindsession` files, and can also import session files in the old Mind WorkStation `.mws` format if you own some (see below).
+- Mind Studio remembers its window size and your last-used folders, and offers to save unsaved changes before closing.
+
+### Optional: your own Mind WorkStation sessions
+
+Mind Studio does **not** include any Mind WorkStation material. If you already own `.mws` session files, you can use them:
+
+- **Open session…** imports a `.mws` file's beat program, tones, band limit and pulse strengths. The original sound files aren't stored inside `.mws` files, so add your own music. A short note lists anything that couldn't be carried over.
+- To have your `.mws` sessions appear in the preset list (named "MWS: …"), put them in a folder and either set the environment variable `MINDSTUDIO_MWS_DIR` to that folder, or name the folder `_private\Default Sessions` and place it in the folder that contains the app or any folder above it. Only files directly inside that folder are read. If neither exists, nothing extra is loaded.
+
+---
+
+## Requirements
+
+- Windows 10 or 11 (Mind Studio uses Windows' built-in codecs to read MP3, M4A and AAC and to write MP3).
+- To build it: the .NET 8 SDK, or Visual Studio 2022 or later with the **.NET desktop development** workload. The free Community edition is fine.
+
+## Build and run
+
+**Visual Studio**
+
+1. Open `MindStudio.sln`.
+2. Make sure **MindStudio.App** is the startup project (right-click it, then **Set as Startup Project**).
+3. Press **F5**. NuGet packages download automatically on the first build.
+
+**Command line**
+
+```
+dotnet build MindStudio.sln
+dotnet run --project src/MindStudio.App
+dotnet test
+```
+
+The tests use only synthetic audio generated in code, so they need no music files.
 
 ## Starting values
 
-- With the band limit on, a volume pulse at 60–80% is clear but still sounds natural. With the band limit off, 30–50% is plenty.
-- Tones work well at -28 to -36 dB under music, with a pitch of 150–300 Hz.
-- A 30-second ease-in avoids a sudden start.
+- With the band limit on, a volume pulse at 60 to 80% is clear but still sounds natural. With the band limit off, 30 to 50% is plenty.
+- Tones sit nicely about 28 to 36 dB under the music, with a pitch of 150 to 300 Hz.
+- Keep pitch panning around 50% for music; higher settings start to warble.
+- Smoother pulse shapes are easier on the ear than sharp ones. If you are unsure, start gentle.
 
-These effects are for relaxation and experimentation. Research on brainwave entrainment is mixed, and none of this is medical advice. Avoid sharp pulsing, especially with flashing visuals, if you have a seizure disorder.
+## How the code is laid out
+
+| Folder | What it holds |
+| --- | --- |
+| `src/MindStudio.Engine` | The audio math: beat program, presets, the streaming renderer, the limiter, playlists, live-stream parsing, the session format and the `.mws` importer. No Windows dependencies. |
+| `src/MindStudio.App` | The Windows app: the main window, the beat-program graph, reading and writing audio files, playback, export, and the live-stream reader (MP3 and AAC). Uses [NAudio](https://github.com/naudio/NAudio). |
+| `tests/MindStudio.Engine.Tests` | Fast xUnit tests of the engine. |
+
+The heart of it is `EntrainmentStream` (`src/MindStudio.Engine/EntrainmentStream.cs`). It pulls audio a block at a time from the playlist or the live stream, applies the pulses and tones, and hands the result to playback or export. One phase counter drives every effect, so all of them stay in step while the beat rate glides, and jumping to a new position puts the rhythm exactly where it would have been.
+
+## Data the app keeps
+
+Everything stays on your computer, in `%LOCALAPPDATA%\MindStudio`:
+
+- `settings.json`: window position, recent folders, recent stations, and (encrypted) a stream listen key if you gave one.
+- `logs\`: details of any unexpected error, to help with troubleshooting. Listen keys are removed from logs.
+
+## Acknowledgements
+
+Inspired by the brainwave-entrainment studio software of the 2000s, which is no longer sold or supported. Mind Studio shares no code or content with it and is not affiliated with its makers. Mind WorkStation is a trademark of its respective owner and is named here only to describe file compatibility.
