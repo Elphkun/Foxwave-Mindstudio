@@ -197,6 +197,25 @@ internal sealed class StreamPlayer : ISampleProvider, IDisposable
     public long PositionFrames => Interlocked.Read(ref _pendingSeek) is var p && p >= 0 ? p : _stream.Position;
     public long LengthFrames => (Volatile.Read(ref _pendingSwap)?.Stream ?? _stream).LengthFrames;
 
+    // Fading everything out before stopping by itself (the live "Stop playback" ending).
+    private int _stopFadeTotal, _stopFadeLeft = -1;
+    private volatile bool _stopRequested;
+    private double _stopFadeSec;
+
+    /// <summary>Ends the entrainment early from <paramref name="frame"/> on (see <see cref="EntrainmentStream.EndAt"/>).</summary>
+    public void EndEntrainment(long frame) => _stream.EndAt(frame);
+
+    /// <summary>True once an early end has fully faded out.</summary>
+    public bool EntrainmentFadedOut => _stream.FadedOut;
+
+    /// <summary>Fades the whole output out over <paramref name="seconds"/>, then ends playback (the sound card stops
+    /// as it does at the end of the music).</summary>
+    public void FadeOutAndStop(double seconds)
+    {
+        _stopFadeSec = Math.Max(0.01, seconds);
+        _stopRequested = true;
+    }
+
     /// <summary>"Hear original" on every stream the player holds.</summary>
     public bool Bypass
     {
@@ -267,6 +286,22 @@ internal sealed class StreamPlayer : ISampleProvider, IDisposable
         }
 
         _limiter?.Process(_l, _r, n);
+        if (_stopRequested && _stopFadeLeft < 0)
+        {
+            _stopFadeTotal = Math.Max(1, (int)(_stopFadeSec * WaveFormat.SampleRate));
+            _stopFadeLeft = _stopFadeTotal;
+        }
+        if (_stopFadeLeft >= 0)
+        {
+            if (_stopFadeLeft == 0) return 0; // faded out: playback ends here
+            for (int f = 0; f < n; f++)
+            {
+                float g = _stopFadeLeft > 0 ? (float)_stopFadeLeft / _stopFadeTotal : 0f;
+                _l[f] *= g;
+                _r[f] *= g;
+                if (_stopFadeLeft > 0) _stopFadeLeft--;
+            }
+        }
         for (int f = 0; f < n; f++)
         {
             buffer[offset + 2 * f] = _l[f];

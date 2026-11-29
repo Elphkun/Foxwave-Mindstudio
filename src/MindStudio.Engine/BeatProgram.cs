@@ -92,6 +92,20 @@ public sealed class BeatProgram
         return sum * dt;
     }
 
+    /// <summary>
+    /// The same program up to <paramref name="t"/>, then holding the rate it had at that moment for good: the points
+    /// after <paramref name="t"/> are dropped. The beat lines up exactly with the original up to that moment.
+    /// </summary>
+    public BeatProgram HoldFrom(double t)
+    {
+        var p = Clone();
+        p.Sort();
+        double hz = HzAt(t);
+        p.Nodes.RemoveAll(n => n.TimeSec >= t);
+        p.Nodes.Add(new BeatNode(Math.Max(0, t), hz));
+        return p;
+    }
+
     /// <summary>Stretches node times so the last node lands at <paramref name="newLengthSec"/>.</summary>
     public void Rescale(double oldLengthSec, double newLengthSec)
     {

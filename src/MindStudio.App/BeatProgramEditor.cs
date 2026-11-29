@@ -509,7 +509,10 @@ internal sealed class BeatProgramEditor : Control
             using var phText = new SolidBrush(Color.FromArgb(255, 210, 90));
             // Never wider than the graph: long song names are cut short with "…".
             float w = Math.Min(s.Width + 2, Math.Max(1, plot.Width - 4));
-            var box = new RectangleF(SafeClamp(x + 4, plot.Left, plot.Right - w), plot.Top + 2, w, s.Height);
+            var box = new RectangleF(SafeClamp(x + 4, plot.Left + 2, plot.Right - w - 2), plot.Top + 2, w, s.Height);
+            // A dark backing, so the reading stays clear over the band names on the right.
+            using var phBack = new SolidBrush(Color.FromArgb(220, 10, 12, 18));
+            g.FillRectangle(phBack, box.X - 3, box.Y - 1, box.Width + 6, box.Height + 2);
             g.DrawString(now, Font, phText, box, noWrap);
         }
 

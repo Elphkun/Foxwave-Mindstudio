@@ -4,7 +4,8 @@ namespace MindStudio.App;
 
 /// <summary>
 /// A small error log in %LOCALAPPDATA%\MindStudio\logs (one file per day). Writing to it never throws:
-/// if the disk is full or the folder is locked, the entry is simply lost.
+/// if the disk is full or the folder is locked, the entry is simply lost. Private parts of links (listen keys)
+/// are replaced with "xxxx" before anything is written.
 /// </summary>
 internal static class AppLog
 {
@@ -30,7 +31,7 @@ internal static class AppLog
                 Directory.CreateDirectory(Folder);
                 File.AppendAllText(path,
                     $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}] Mind Studio {Version} on {Environment.OSVersion}\r\n" +
-                    $"{context}\r\n{ex}\r\n\r\n");
+                    $"{context}\r\n{MindStudio.Engine.StreamLinks.Redact(ex.ToString())}\r\n\r\n");
             }
         }
         catch (Exception) { /* logging must never crash the app */ }

@@ -55,6 +55,8 @@ public sealed class EntrainmentStream
     /// <summary>Plays the source untouched ("Hear original"). The effects keep their place, so switching back is seamless.</summary>
     public volatile bool Bypass;
 
+    private long _endFrame = -1; // where the entrainment starts fading out early (-1 = only at the music's end)
+
     public EntrainmentStream(IStereoSource source, BeatProgram program, EntrainmentSettings settings)
     {
         _source = source;
@@ -72,6 +74,36 @@ public sealed class EntrainmentStream
     public int SampleRate => _sr;
     public long LengthFrames => _source.LengthFrames;
     public long Position => _pos;
+
+    /// <summary>
+    /// Ends the entrainment early: from <paramref name="frame"/> on, every pulse and tone fades out over the ease-out
+    /// time (at once if that's 0), and the music plays on untouched. Used for live streams, which have no end of
+    /// their own. An earlier end that's already set is kept. Safe to call from any thread.
+    /// </summary>
+    public void EndAt(long frame)
+    {
+        frame = Math.Max(0, frame);
+        long cur = Interlocked.Read(ref _endFrame);
+        while (cur < 0 || frame < cur)
+        {
+            long seen = Interlocked.CompareExchange(ref _endFrame, frame, cur);
+            if (seen == cur) return;
+            cur = seen;
+        }
+    }
+
+    /// <summary>Where the early end starts, or -1 if none was set.</summary>
+    public long EndFrame => Interlocked.Read(ref _endFrame);
+
+    /// <summary>True once an early end has fully faded out: from here on only the music is heard.</summary>
+    public bool FadedOut
+    {
+        get
+        {
+            long end = Interlocked.Read(ref _endFrame);
+            return end >= 0 && _pos >= end + (long)Math.Ceiling(_cfg.S.EaseOutSec * _sr);
+        }
+    }
 
     /// <summary>Use new settings and/or a new beat program from the next block on. Safe to call from any thread.</summary>
     public void Update(BeatProgram program, EntrainmentSettings settings) => _cfg = new Config(program, settings, _sr);
@@ -141,6 +173,8 @@ public sealed class EntrainmentStream
         var cur = _cur;
         int nValues = cur.Length;
         bool bypass = Bypass;
+        long endFrame = Interlocked.Read(ref _endFrame);
+        double endSec = endFrame >= 0 ? (double)endFrame / _sr : double.PositiveInfinity;
 
         for (int i = 0; i < n; i++)
         {
@@ -154,6 +188,7 @@ public sealed class EntrainmentStream
             double t = (double)(_pos + i) / _sr;
             double beatHz = Math.Clamp(cfg.Program.HzAt(t), BeatProgram.MinHz, BeatProgram.MaxHz);
             double ease = Renderer.Ease(t, _totalSec, s.EaseInSec, s.EaseOutSec);
+            if (t >= endSec) ease = Math.Min(ease, s.EaseOutSec > 0 ? Math.Max(0.0, 1.0 - (t - endSec) / s.EaseOutSec) : 0.0);
 
             double l = _inL[i] * cur[MusicGain];
             double r = _inR[i] * cur[MusicGain];

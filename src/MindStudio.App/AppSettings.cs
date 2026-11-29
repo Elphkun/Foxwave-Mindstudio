@@ -17,6 +17,9 @@ internal sealed class AppSettings
     public string? SessionFolder { get; set; }
     public string? ExportFolder { get; set; }
 
+    /// <summary>What a live stream does when its program runs out (a <see cref="LiveEndAction"/> name).</summary>
+    public string? LiveEndAction { get; set; }
+
     private static string FilePath =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MindStudio", "settings.json");
 

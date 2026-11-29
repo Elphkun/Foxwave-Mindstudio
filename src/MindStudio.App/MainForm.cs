@@ -3,6 +3,17 @@ using NAudio.Wave;
 
 namespace MindStudio.App;
 
+/// <summary>What a live stream does when its program runs out, or when End now is pressed.</summary>
+internal enum LiveEndAction
+{
+    /// <summary>Keep entraining at the rate the program ended on.</summary>
+    Hold,
+    /// <summary>Fade the pulses and tones out over the ease-out time; the music plays on clean.</summary>
+    FadeOut,
+    /// <summary>Fade the entrainment out, then fade the music and stop.</summary>
+    Stop,
+}
+
 internal sealed class MainForm : Form
 {
     private const int DefaultSampleRate = 44100;
@@ -27,6 +38,22 @@ internal sealed class MainForm : Form
     private double? _pendingSeekSec;       // a seek waiting for the throttle timer
     private int _swapVersion;              // newest playlist swap being prepared; older ones are dropped
     private EventHandler<StoppedEventArgs>? _onPlaybackStopped;
+
+    // Live stream (internet radio). The link may hold a private listen key: it is never saved or logged.
+    private LiveStreamReader? _live;           // the station being listened to
+    private LiveSource? _liveSource;           // the buffer between the network and the sound card
+    private bool _playingLive;                 // the current playback is a live stream
+    private bool _liveConnecting;              // connecting or buffering before sound starts (or resumes)
+    private bool _liveDry;                     // the stream's buffer ran dry: playing silence until audio returns
+    private CancellationTokenSource? _liveConnectCts;
+    private int _liveVersion;                  // bumps on every stop, so a connect that finishes late is dropped
+    private string _liveStation = "", _liveState = "", _liveTitle = "";
+    private bool _liveEnded;                   // the program has ended (its time ran out, or End now)
+    private LiveEndAction _liveEndApplied;     // what was done when it ended
+    private double? _liveHoldSec;              // holding the beat from here on (points after it are ignored)
+    private bool _liveStopping;                // fading everything out before stopping
+    private bool _liveFadedShown;              // the status already says the entrainment has faded out
+    private const double LiveStopFadeSec = 3.0;
 
     // Controls
     private readonly ListView _songList = new()
@@ -55,7 +82,13 @@ internal sealed class MainForm : Form
     private readonly Button _exportWav = new() { Text = "Export WAV…", AutoSize = true };
     private readonly Button _exportMp3 = new() { Text = "Export MP3…", AutoSize = true };
     private readonly ProgressBar _progress = new() { Width = 140, Height = 18, Margin = new Padding(8, 8, 8, 0) };
-    private readonly Label _status = new() { AutoSize = true, UseMnemonic = false, Padding = new Padding(0, 7, 0, 0) };
+    private readonly Label _status = new() { AutoSize = false, AutoEllipsis = true, UseMnemonic = false, Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft };
+    private readonly ToolTip _statusTip = new();
+    private readonly CheckBox _liveOn = new() { Text = "Live stream:", AutoSize = true, Padding = new Padding(0, 5, 0, 0) };
+    private readonly TextBox _liveLink = new() { Width = 380, PlaceholderText = "Paste a .pls or stream link (Shoutcast / Icecast MP3, e.g. DI.FM)" };
+    private readonly ComboBox _liveEnd = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 210, Visible = false, Margin = new Padding(6, 3, 3, 3) };
+    private readonly Button _endNow = new() { Text = "End now", AutoSize = true, Enabled = false, Visible = false };
+    private readonly Label _lengthLabel = new() { Text = "Length without music (min):", AutoSize = true, Padding = new Padding(0, 7, 0, 0) };
     private readonly System.Windows.Forms.Timer _uiTimer = new() { Interval = 100 };
     private readonly System.Windows.Forms.Timer _seekTimer = new() { Interval = 30 }; // at most ~30 seeks a second while dragging
 
@@ -209,8 +242,9 @@ internal sealed class MainForm : Form
         var top = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(8, 8, 8, 4), WrapContents = false };
         top.Controls.AddRange(new Control[]
         {
-            new Label { Text = "Length without music (min):", AutoSize = true, Padding = new Padding(0, 7, 0, 0) }, _lengthMin,
+            _lengthLabel, _lengthMin, _liveEnd,
             new Label { Width = 24 }, newSession, openSession, saveSession,
+            new Label { Width = 24 }, _liveOn, _liveLink,
         });
 
         // Left, top: the playlist.
@@ -339,10 +373,16 @@ internal sealed class MainForm : Form
         middle.Controls.Add(right, 1, 0);
 
         var bottom = new FlowLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true, Padding = new Padding(8, 6, 8, 8), WrapContents = false };
-        bottom.Controls.AddRange(new Control[] { _play, _stop, _bypass, _seek, _time, _exportWav, _exportMp3, _progress, _status });
+        _liveEnd.Items.AddRange(new object[] { "then hold the last beat", "then fade out the entrainment", "then stop playback" });
+        _liveEnd.SelectedIndex = Enum.TryParse<LiveEndAction>(_prefs.LiveEndAction, out var endAction) ? (int)endAction : 0;
+        bottom.Controls.AddRange(new Control[] { _play, _stop, _endNow, _bypass, _seek, _time, _exportWav, _exportMp3, _progress });
+        // The status gets a row of its own, so long messages (station, song, program state) aren't cut off.
+        var statusRow = new Panel { Dock = DockStyle.Bottom, Height = LogicalToDeviceUnits(26), Padding = new Padding(12, 0, 12, 6) };
+        statusRow.Controls.Add(_status);
 
         Controls.Add(middle);
         Controls.Add(bottom);
+        Controls.Add(statusRow);
         Controls.Add(top);
     }
 
@@ -425,10 +465,10 @@ internal sealed class MainForm : Form
         };
         _lengthMin.ValueChanged += (_, _) =>
         {
-            if (_loadingUi || _songs.Count > 0) return;
+            if (_loadingUi || (_songs.Count > 0 && !_liveOn.Checked)) return;
             double old = _session.LengthSec;
             _session.LengthSec = (double)_lengthMin.Value * 60;
-            _editor.Rescale(old, _session.LengthSec); // stretches the points and the undo history together
+            _editor.Rescale(old, _session.LengthSec); // stretches the points and the undo history together, live too
             SettingsChanged();
         };
         _crossfade.ValueChanged += (_, _) =>
@@ -491,6 +531,16 @@ internal sealed class MainForm : Form
             };
 
         _play.Click += (_, _) => TogglePlay();
+        _liveOn.CheckedChanged += (_, _) => LiveModeChanged();
+        _endNow.Click += (_, _) => EndLiveNow();
+        _liveEnd.SelectedIndexChanged += (_, _) =>
+        {
+            _prefs.LiveEndAction = SelectedLiveEnd.ToString();
+            // Already ended, and now asked for a stronger ending (hold < fade out < stop): do it now.
+            if (_playingLive && _liveEnded && SelectedLiveEnd > _liveEndApplied)
+                ApplyLiveEnd(SelectedLiveEnd, LivePositionSec());
+        };
+        _liveLink.TextChanged += (_, _) => { if (_liveLink.Text.Trim().Length > 0 && !_liveOn.Checked) _liveOn.Checked = true; };
         _stop.Click += (_, _) => { StopPlayback(); SetCue(0); };
         _bypass.CheckedChanged += (_, _) => { if (_player != null) _player.Bypass = _bypass.Checked; };
         _seek.Scroll += (_, _) => RequestSeek(_seek.Value / 10.0); // the bar counts tenths of a second
@@ -523,7 +573,7 @@ internal sealed class MainForm : Form
             _uiTimer.Stop();
             _seekTimer.Stop();
         };
-        FormClosed += (_, _) => { _uiTimer.Dispose(); _seekTimer.Dispose(); _songEditTimer.Dispose(); };
+        FormClosed += (_, _) => { _uiTimer.Dispose(); _seekTimer.Dispose(); _songEditTimer.Dispose(); _statusTip.Dispose(); };
     }
 
     /// <summary>While playing, hand the new settings and beat program to the stream: they're heard within a block.</summary>
@@ -532,15 +582,16 @@ internal sealed class MainForm : Form
         MarkDirty();
         if (_player != null)
         {
-            _player.Update(_session.Program, _session.Settings);
-            SetStatus("Updated.");
+            _player.Update(ProgramForPlayer(), _session.Settings);
+            if (_playingLive) ShowLiveStatus(); else SetStatus("Updated.");
         }
         else SetStatus("Settings changed. Press Play to hear them.");
     }
 
     // ───────────────────────────── session <-> UI ─────────────────────────────
 
-    private double CurrentLength() => _timeline != null ? (double)_timeline.TotalFrames / _timeline.SampleRate : _session.LengthSec;
+    /// <summary>The beat program's timeline: the playlist's length, or the set length for tones only and live streams.</summary>
+    private double CurrentLength() => !_liveOn.Checked && _timeline != null ? (double)_timeline.TotalFrames / _timeline.SampleRate : _session.LengthSec;
 
     private void ApplySessionToUi()
     {
@@ -716,10 +767,10 @@ internal sealed class MainForm : Form
         _timeline = _songs.Count > 0 ? AudioIO.Timeline(_songs, _session.Playlist.CrossfadeSec) : null;
         double now = CurrentLength();
         if (stretch) _editor.Rescale(old, now); else _editor.LengthSec = now;
-        _lengthMin.Enabled = _songs.Count == 0;
+        _lengthMin.Enabled = _songs.Count == 0 || _liveOn.Checked;
         RefreshSongList();
 
-        if (playingAt is { } t) SwapPlaylistWhilePlaying(Math.Min(t, Math.Max(0, now - 1)));
+        if (playingAt is { } t) { if (!_playingLive) SwapPlaylistWhilePlaying(Math.Min(t, Math.Max(0, now - 1))); }
         else SetCue(Math.Min(_cueSec, now));
     }
 
@@ -1016,13 +1067,24 @@ internal sealed class MainForm : Form
     /// <summary>Play / Pause / Resume, from the button or the Space bar.</summary>
     private void TogglePlay()
     {
-        if (_output == null) { StartPlayback(_cueSec); return; }
+        if (_liveConnecting) return;
+        if (_output == null)
+        {
+            if (_liveOn.Checked) StartLivePlayback(); else StartPlayback(_cueSec);
+            return;
+        }
         if (_output.PlaybackState == PlaybackState.Playing)
         {
             _output.Pause();
             _play.Text = "▶ Play";
-            SetStatus("Paused. Press Play or Space to carry on.");
+            if (_playingLive)
+            {
+                PauseLive();
+                SetStatus("Paused. The stream reconnects when you carry on; the beat program waits.");
+            }
+            else SetStatus("Paused. Press Play or Space to carry on.");
         }
+        else if (_playingLive) ResumeLive();
         else
         {
             _output.Play();
@@ -1039,11 +1101,17 @@ internal sealed class MainForm : Form
         IStereoSource source;
         try { source = SourceFactory()(); }
         catch (Exception ex) { ShowError($"Couldn't open the music for playback.\n\n{ex.Message}"); return; }
+        if (StartOutput(source, source as IDisposable, startSec)) SetStatus("Playing. Changes are heard right away.");
+    }
 
+    /// <summary>Runs <paramref name="source"/> through the entrainment to the sound card. The player disposes
+    /// <paramref name="owned"/> when playback ends. False (with the error shown) if the sound card wouldn't start.</summary>
+    private bool StartOutput(IStereoSource source, IDisposable? owned, double startSec)
+    {
         try
         {
             var stream = new EntrainmentStream(source, _session.Program, _session.Settings) { Bypass = _bypass.Checked };
-            _player = new StreamPlayer(stream, source as IDisposable, _session.Settings.PreventClipping);
+            _player = new StreamPlayer(stream, owned, _session.Settings.PreventClipping);
             _output = new WaveOutEvent { DesiredLatency = 200 };
             var output = _output;
             // Raised on NAudio's side when the music ends (or the device fails). StopPlayback unhooks this before it
@@ -1056,8 +1124,10 @@ internal sealed class MainForm : Form
                     BeginInvoke(() =>
                     {
                         if (_output != output || _closing) return;
+                        bool finished = _liveStopping;
                         StopPlayback();
                         SetCue(0);
+                        if (finished) SetStatus("Program over. Playback stopped.");
                         if (e.Exception != null)
                         {
                             AppLog.Error(e.Exception, "Playback stopped");
@@ -1075,17 +1145,21 @@ internal sealed class MainForm : Form
         catch (Exception ex)
         {
             StopPlayback();
-            (source as IDisposable)?.Dispose();
-            ShowError($"Couldn't start playback.\n\n{ex.Message}");
-            return;
+            owned?.Dispose();
+            ShowError($"Couldn't start playback.\n\n{StreamLinks.Redact(ex.Message)}");
+            return false;
         }
         _stop.Enabled = true;
         _play.Text = "❚❚ Pause";
-        SetStatus("Playing. Changes are heard right away.");
+        return true;
     }
 
     private void StopPlayback()
     {
+        _liveVersion++;
+        _liveConnectCts?.Cancel();
+        _liveConnectCts = null;
+        if (_liveConnecting) { _liveConnecting = false; SetBusy(false); }
         if (_output != null)
         {
             var o = _output;
@@ -1097,6 +1171,16 @@ internal sealed class MainForm : Form
         }
         _player?.Dispose(); // the sound card has stopped pulling, so the decoders can go
         _player = null;
+        _live?.Dispose();   // after the sound card: closes the connection, and its thread ends
+        _live = null;
+        _liveSource = null;
+        _playingLive = false;
+        _liveDry = false;
+        _liveEnded = false;
+        _liveHoldSec = null;
+        _liveStopping = false;
+        _liveFadedShown = false;
+        _endNow.Enabled = false;
         _swapVersion++;     // drop any playlist swap still being prepared
         _stop.Enabled = false;
         if (!IsDisposed) _play.Text = "▶ Play";
@@ -1114,6 +1198,7 @@ internal sealed class MainForm : Form
     /// <summary>Seeks from the bar or the time axis, at most every 30 ms while dragging.</summary>
     private void RequestSeek(double sec)
     {
+        if (_liveOn.Checked) return; // a live stream can't seek
         _pendingSeekSec = sec;
         // Move the visible playhead straight away; the audio follows on the timer.
         _editor.PlayheadSec = sec;
@@ -1185,6 +1270,18 @@ internal sealed class MainForm : Form
         if (_seek.Maximum != max) _seek.Maximum = max;
         if (!_seek.Capture && _pendingSeekSec == null) _seek.Value = Math.Clamp((int)Math.Round(pos * 10), 0, max);
         if (_pendingSeekSec == null) _time.Text = $"{FormatTime(pos)} / {FormatTime(len)}";
+        if (_playingLive && _player != null && !_liveConnecting)
+        {
+            // The program's time is up: do what "then" says.
+            if (!_liveEnded && pos >= len) ApplyLiveEnd(SelectedLiveEnd, len);
+            bool faded = _player.EntrainmentFadedOut;
+            if (faded != _liveFadedShown) { _liveFadedShown = faded; ShowLiveStatus(); }
+            if (_liveSource != null && _output?.PlaybackState == PlaybackState.Playing)
+            {
+                bool dry = !_liveSource.IsPlayingAudio;
+                if (dry != _liveDry) { _liveDry = dry; ShowLiveStatus(); }
+            }
+        }
     }
 
     private static string FormatTime(double sec) =>
@@ -1194,6 +1291,7 @@ internal sealed class MainForm : Form
     private async Task ExportAsync(bool mp3)
     {
         if (_exportCts != null) { _exportCts.Cancel(); return; } // the button reads "Cancel export" meanwhile
+        if (_liveOn.Checked) return; // live streams play only
 
         var ext = mp3 ? "mp3" : "wav";
         using var dlg = new SaveFileDialog
@@ -1251,11 +1349,244 @@ internal sealed class MainForm : Form
             if (!IsDisposed)
             {
                 button.Text = label;
-                other.Enabled = true;
+                other.Enabled = !_liveOn.Checked;
                 _progress.Value = 0;
                 if (_closeWhenExportEnds) BeginInvoke(Close); // the export has stopped: finish closing
             }
         }
+    }
+
+    // ───────────────────────────── live stream ─────────────────────────────
+
+    /// <summary>Switching between the playlist and a live stream. The beat program's timeline follows the switch.</summary>
+    private void LiveModeChanged()
+    {
+        bool live = _liveOn.Checked;
+        if (_output != null || _liveConnecting) StopPlayback();
+        double playlistLen = _timeline != null ? (double)_timeline.TotalFrames / _timeline.SampleRate : _session.LengthSec;
+        double old = live ? playlistLen : _session.LengthSec;
+        _editor.Rescale(old, CurrentLength());
+        _lengthMin.Enabled = _songs.Count == 0 || live;
+        _lengthLabel.Text = live ? "Program length (min):" : "Length without music (min):";
+        _seek.Enabled = !live;
+        _liveEnd.Visible = _endNow.Visible = live;
+        if (_exportCts == null) _exportWav.Enabled = _exportMp3.Enabled = !live && _play.Enabled;
+        SetCue(0);
+        SetStatus(live
+            ? "Live stream: paste the station's link, set the program length, then Play. After the program's last point the beat holds steady. Live streams can't be exported."
+            : "Back to the playlist.");
+    }
+
+    /// <summary>Connects to the station, waits until a few seconds are buffered, then plays it through the entrainment.</summary>
+    private async void StartLivePlayback()
+    {
+        StopPlayback();
+        ReadUiIntoSession();
+        string link = _liveLink.Text.Trim();
+        if (link.Length == 0)
+        {
+            ShowError("Paste a stream link first: the station's .pls link, or its direct stream link.");
+            return;
+        }
+        int version = ++_liveVersion;
+        var cts = _liveConnectCts = new CancellationTokenSource();
+        _liveConnecting = true;
+        SetBusy(true, "Connecting to the stream…");
+        _stop.Enabled = true; // Stop cancels the connection attempt
+        LiveStreamReader? reader = null;
+        try
+        {
+            reader = await LiveStreamReader.OpenAsync(link, cts.Token);
+            if (version != _liveVersion || _closing || IsDisposed) return;
+            var source = new LiveSource(reader.SampleRate);
+            _liveStation = reader.StationName;
+            _liveTitle = "";
+            _liveState = "Live";
+            HookLive(reader);
+            reader.Start(source);
+            _live = reader;
+            _liveSource = source;
+            reader = null; // the form owns it now
+            if (!await WaitForBufferAsync(source, version, cts.Token)) return;
+            _liveConnecting = false;
+            SetBusy(false);
+            _playingLive = true;
+            if (StartOutput(source, null, 0))
+            {
+                _endNow.Enabled = true;
+                ShowLiveStatus();
+            }
+        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
+        catch (Exception ex) when (version == _liveVersion && !_closing && !IsDisposed)
+        {
+            StopPlayback();
+            AppLog.Error(ex, "Connecting to a live stream");
+            ShowError($"Couldn't play the stream.\n\n{StreamLinks.Redact(ex.Message)}");
+        }
+        catch (Exception) { } // stopped or closing meanwhile
+        finally
+        {
+            reader?.Dispose();
+            EndLiveConnect(version, cts);
+        }
+    }
+
+    /// <summary>Pausing a live stream hangs up, like a radio: the buffer empties and the beat program's clock stops.</summary>
+    private void PauseLive()
+    {
+        _live?.Dispose();
+        _live = null;
+        _liveSource?.Clear();
+        _liveDry = false;
+    }
+
+    /// <summary>Reconnects after a pause, buffers again, then carries on where the beat program left off.</summary>
+    private async void ResumeLive()
+    {
+        if (_liveSource is not { } source || _output == null) return;
+        int version = _liveVersion;
+        var cts = _liveConnectCts = new CancellationTokenSource();
+        _liveConnecting = true;
+        SetBusy(true, "Reconnecting to the stream…");
+        LiveStreamReader? reader = null;
+        try
+        {
+            reader = await LiveStreamReader.OpenAsync(_liveLink.Text.Trim(), cts.Token);
+            if (version != _liveVersion || _closing || IsDisposed) return;
+            if (reader.SampleRate != source.SampleRate)
+            {
+                // The station changed format while paused: start over at the new rate.
+                StartLivePlayback();
+                return;
+            }
+            _liveStation = reader.StationName;
+            _liveTitle = "";
+            _liveState = "Live";
+            HookLive(reader);
+            reader.Start(source);
+            _live = reader;
+            reader = null;
+            if (!await WaitForBufferAsync(source, version, cts.Token)) return;
+            _liveConnecting = false;
+            SetBusy(false);
+            _output?.Play();
+            _play.Text = "❚❚ Pause";
+            ShowLiveStatus();
+        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
+        catch (Exception ex) when (version == _liveVersion && !_closing && !IsDisposed)
+        {
+            StopPlayback();
+            AppLog.Error(ex, "Reconnecting to a live stream after a pause");
+            ShowError($"Couldn't reconnect to the stream.\n\n{StreamLinks.Redact(ex.Message)}");
+        }
+        catch (Exception) { }
+        finally
+        {
+            reader?.Dispose();
+            EndLiveConnect(version, cts);
+        }
+    }
+
+    private void EndLiveConnect(int version, CancellationTokenSource cts)
+    {
+        if (_liveConnectCts == cts) _liveConnectCts = null;
+        cts.Dispose();
+        if (version == _liveVersion && _liveConnecting)
+        {
+            _liveConnecting = false;
+            if (!_closing && !IsDisposed) SetBusy(false);
+        }
+    }
+
+    /// <summary>Waits (without blocking the window) until the start of the stream is buffered. False if stopped meanwhile.</summary>
+    private async Task<bool> WaitForBufferAsync(LiveSource source, int version, CancellationToken ct)
+    {
+        var started = DateTime.UtcNow;
+        while (source.BufferedSec < LiveSource.StartSec)
+        {
+            await Task.Delay(100, ct);
+            if (version != _liveVersion || _closing || IsDisposed) return false;
+            if (DateTime.UtcNow - started > TimeSpan.FromSeconds(30)) break; // play anyway: the source waits for audio itself
+            int pct = Math.Min(99, (int)(100 * source.BufferedSec / LiveSource.StartSec));
+            SetStatus(_liveState == "Live" ? $"Buffering {_liveStation}… {pct}%" : $"{_liveState} {_liveStation}");
+        }
+        return true;
+    }
+
+    /// <summary>The reader's news arrives on its own thread; it's shown only if that reader is still the one playing.</summary>
+    private void HookLive(LiveStreamReader reader)
+    {
+        reader.StatusChanged += state => OnLiveEvent(reader, () => { _liveState = state; ShowLiveStatus(); });
+        reader.TitleChanged += title => OnLiveEvent(reader, () => { _liveTitle = title; ShowLiveStatus(); });
+    }
+
+    private void OnLiveEvent(LiveStreamReader reader, Action apply)
+    {
+        if (_closing || IsDisposed || Disposing || !IsHandleCreated) return;
+        try { BeginInvoke(() => { if (_live == reader && !_closing && !IsDisposed) apply(); }); }
+        catch (InvalidOperationException) { } // the window closed meanwhile
+    }
+
+    private void ShowLiveStatus()
+    {
+        if (!_playingLive || _liveConnecting) return;
+        string state = _liveState == "Live" && _liveDry ? "Waiting for audio" : _liveState;
+        string text = $"{state}: {_liveStation}";
+        if (_liveTitle.Length > 0) text += $" · Now playing: {_liveTitle}";
+        if (_liveEnded)
+        {
+            text += _liveEndApplied switch
+            {
+                LiveEndAction.Hold => $" · Program over, holding {ProgramForPlayer().HzAt(LivePositionSec()):0.0} Hz",
+                LiveEndAction.FadeOut => _player?.EntrainmentFadedOut == true ? " · Entrainment off" : " · Fading out the entrainment",
+                _ => " · Fading out, then stopping",
+            };
+        }
+        SetStatus(text);
+    }
+
+    private LiveEndAction SelectedLiveEnd => (LiveEndAction)Math.Max(0, _liveEnd.SelectedIndex);
+
+    private double LivePositionSec() => _player != null ? (double)_player.PositionFrames / _player.WaveFormat.SampleRate : 0;
+
+    /// <summary>The program the player should follow: the session's, or (once a live program holds) the same up to
+    /// the hold and flat after it.</summary>
+    private BeatProgram ProgramForPlayer() =>
+        _playingLive && _liveHoldSec is { } h ? _session.Program.HoldFrom(h) : _session.Program;
+
+    /// <summary>End now: does what "then" says, right away. Pressed again after an ending, it takes the next step
+    /// (holding becomes a fade-out, a fade-out becomes a stop).</summary>
+    private void EndLiveNow()
+    {
+        if (!_playingLive || _player == null) return;
+        var action = SelectedLiveEnd;
+        if (_liveEnded && action <= _liveEndApplied) action = (LiveEndAction)Math.Min((int)LiveEndAction.Stop, (int)_liveEndApplied + 1);
+        ApplyLiveEnd(action, LivePositionSec());
+    }
+
+    /// <summary>Ends a live program at <paramref name="atSec"/>: hold the beat there, or fade the entrainment out from there.</summary>
+    private void ApplyLiveEnd(LiveEndAction action, double atSec)
+    {
+        if (_player == null) return;
+        _liveEnded = true;
+        _liveEndApplied = action;
+        if (action == LiveEndAction.Hold)
+        {
+            _liveHoldSec ??= atSec;
+            _player.Update(ProgramForPlayer(), _session.Settings);
+        }
+        else _player.EndEntrainment((long)(atSec * _player.WaveFormat.SampleRate));
+        if (action == LiveEndAction.Stop && !_liveStopping)
+        {
+            // Everything fades together over the ease-out time (at least 3 s), then playback stops by itself.
+            _liveStopping = true;
+            _player.FadeOutAndStop(Math.Max(LiveStopFadeSec, _session.Settings.EaseOutSec));
+        }
+        // While holding, End now still fades out; after a fade-out, it stops.
+        _endNow.Enabled = action != LiveEndAction.Stop;
+        ShowLiveStatus();
     }
 
     // ───────────────────────────── helpers ─────────────────────────────
@@ -1263,14 +1594,19 @@ internal sealed class MainForm : Form
     private void SetBusy(bool busy, string? message = null)
     {
         _play.Enabled = !busy;
-        if (_exportCts == null) _exportWav.Enabled = _exportMp3.Enabled = !busy;
+        if (_exportCts == null) _exportWav.Enabled = _exportMp3.Enabled = !busy && !_liveOn.Checked;
         _progress.Style = ProgressBarStyle.Continuous;
         if (!busy) _progress.Value = 0;
         if (message != null) SetStatus(message);
         UseWaitCursor = busy && _output == null;
     }
 
-    private void SetStatus(string text) => _status.Text = text;
+    private void SetStatus(string text)
+    {
+        if (_status.Text == text) return;
+        _status.Text = text;
+        _statusTip.SetToolTip(_status, text);
+    }
 
     private void ShowError(string text) => MessageBox.Show(this, text, "Mind Studio", MessageBoxButtons.OK, MessageBoxIcon.Warning);
 }
