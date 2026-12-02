@@ -84,6 +84,11 @@ internal sealed class MainForm : Form
     private readonly ProgressBar _progress = new() { Width = 140, Height = 18, Margin = new Padding(8, 8, 8, 0) };
     private readonly Label _status = new() { AutoSize = false, AutoEllipsis = true, UseMnemonic = false, Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft };
     private readonly ToolTip _statusTip = new();
+    // The app's own volume, the same slider as Mind Studio's in the Windows Volume Mixer (see AppVolume).
+    private readonly TrackBar _appVolumeBar = new() { Minimum = 0, Maximum = 100, TickStyle = TickStyle.None, AutoSize = false, Width = 110, SmallChange = 2, LargeChange = 10, AccessibleName = "App volume" };
+    private readonly Label _appVolumeText = new() { AutoSize = true, Padding = new Padding(0, 3, 0, 0), ForeColor = SystemColors.GrayText };
+    private AppVolume? _appVolume;
+    private bool _settingAppVolume;            // the slider is being moved from code (following the mixer), not by hand
     private readonly CheckBox _liveOn = new() { Text = "Live stream:", AutoSize = true, Padding = new Padding(0, 5, 0, 0) };
     private readonly ComboBox _liveLink = new() { Width = 380, DropDownStyle = ComboBoxStyle.DropDown, DropDownWidth = 420 };
     private readonly Button _streamSettings = new() { Text = "Stream settings…", AutoSize = true, Visible = false };
@@ -382,8 +387,13 @@ internal sealed class MainForm : Form
         _liveEnd.SelectedIndex = Enum.TryParse<LiveEndAction>(_prefs.LiveEndAction, out var endAction) ? (int)endAction : 0;
         bottom.Controls.AddRange(new Control[] { _play, _stop, _endNow, _bypass, _seek, _time, _exportWav, _exportMp3, _progress });
         // The status gets a row of its own, so long messages (station, song, program state) aren't cut off.
-        var statusRow = new Panel { Dock = DockStyle.Bottom, Height = LogicalToDeviceUnits(26), Padding = new Padding(12, 0, 12, 6) };
+        var statusRow = new Panel { Dock = DockStyle.Bottom, Height = LogicalToDeviceUnits(30), Padding = new Padding(12, 0, 12, 4) };
         statusRow.Controls.Add(_status);
+        // The app volume sits at the right end of the status row, like a volume control on a status bar.
+        _appVolumeBar.Height = LogicalToDeviceUnits(24);
+        var volumeBox = new FlowLayoutPanel { Dock = DockStyle.Right, AutoSize = true, WrapContents = false, Margin = Padding.Empty, Padding = new Padding(8, 0, 0, 0) };
+        volumeBox.Controls.AddRange(new Control[] { new Label { Text = "Volume", AutoSize = true, Padding = new Padding(0, 3, 0, 0) }, _appVolumeBar, _appVolumeText });
+        statusRow.Controls.Add(volumeBox);
         statusRow.Controls.Add(_liveLight); // docked left of the status text
         _liveLight.Font = new Font(Font, FontStyle.Bold);
         // A grey hint inside the empty link box (Windows' "cue banner").
@@ -562,6 +572,19 @@ internal sealed class MainForm : Form
         _exportWav.Click += async (_, _) => await ExportAsync(mp3: false);
         _exportMp3.Click += async (_, _) => await ExportAsync(mp3: true);
 
+        _appVolume = new AppVolume();
+        _appVolume.Changed += (_, _) => ShowAppVolume();
+        _appVolumeBar.ValueChanged += (_, _) =>
+        {
+            if (_settingAppVolume || _appVolume == null) return;
+            _appVolume.Volume = _appVolumeBar.Value / 100f;
+            ShowAppVolume();
+        };
+        ShowAppVolume();
+        _statusTip.SetToolTip(_appVolumeBar,
+            "How loud Mind Studio plays, without touching your computer's main volume. It's the same slider as " +
+            "Mind Studio's in the Windows Volume Mixer, so moving either one moves both. Exported files aren't affected.");
+
         _uiTimer.Tick += (_, _) => UpdatePlaybackUi();
         _uiTimer.Start(); // also keeps the seek bar's range and the cue up to date while stopped
         FormClosing += (_, e) =>
@@ -586,7 +609,28 @@ internal sealed class MainForm : Form
             _uiTimer.Stop();
             _seekTimer.Stop();
         };
-        FormClosed += (_, _) => { _uiTimer.Dispose(); _seekTimer.Dispose(); _songEditTimer.Dispose(); _statusTip.Dispose(); };
+        FormClosed += (_, _) => { _appVolume?.Dispose(); _appVolume = null; _uiTimer.Dispose(); _seekTimer.Dispose(); _songEditTimer.Dispose(); _statusTip.Dispose(); };
+    }
+
+    /// <summary>Moves the app volume slider and its label to match Windows (after a change from either side).</summary>
+    private void ShowAppVolume()
+    {
+        if (_appVolume is not { Available: true } v)
+        {
+            _appVolumeBar.Enabled = false;
+            _appVolumeText.Text = "–";
+            return;
+        }
+        _appVolumeBar.Enabled = true;
+        int pct = (int)Math.Round(v.Volume * 100);
+        // Leave the slider alone while it's being dragged; it already shows what the hand is doing.
+        if (!_appVolumeBar.Capture && _appVolumeBar.Value != pct)
+        {
+            _settingAppVolume = true;
+            try { _appVolumeBar.Value = Math.Clamp(pct, 0, 100); }
+            finally { _settingAppVolume = false; }
+        }
+        _appVolumeText.Text = v.Muted ? "Muted" : $"{pct}%";
     }
 
     /// <summary>While playing, hand the new settings and beat program to the stream: they're heard within a block.</summary>
